@@ -1,8 +1,12 @@
+import io
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
-from sklearn.model_selection import train_test_split, train_test_split as sklearn_train_test_split
+from sklearn.model_selection import KFold, cross_validate as sklearn_cross_validate, train_test_split, train_test_split as sklearn_train_test_split
+from sklearn.linear_model import Ridge
+from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.pipeline import Pipeline
 
 from app.main import app
@@ -101,15 +105,106 @@ def test_test_labels_cannot_affect_model_selection(monkeypatch):
 
 def test_reports_warning_when_selected_model_does_not_beat_dummy(monkeypatch):
     preview = upload_csv(SAMPLE_CSV.read_bytes())
-
-    def uninformative_test_split(*args, **kwargs):
-        x_train, x_test, y_train, y_test = sklearn_train_test_split(*args, **kwargs)
-        return x_train, x_test, y_train, y_test.map(lambda _: "unseen-test-label")
-
-    monkeypatch.setattr(tabular_models, "train_test_split", uninformative_test_split)
+    monkeypatch.setattr(tabular_models, "_metric_report", lambda task, actual, predicted: {"accuracy": 0.5, "balanced_accuracy": 0.4, "f1_macro": 0.4})
     result = tabular_models.train_model(preview.json()["dataset_id"], "renewed", "classification")
     assert result["beats_dummy"] is False
     assert "did not beat the dummy baseline" in result["warning"]
+
+
+def test_numeric_scaling_is_fitted_inside_training_pipeline(monkeypatch):
+    rows = ["feature,target"] + [f"{index * 1000},{index * 3 + 4}" for index in range(20)]
+    frame = pd.read_csv(io.StringIO("\n".join(rows)))
+    x_train, _, y_train, _ = train_test_split(frame[["feature"]], frame["target"], test_size=0.2, random_state=42)
+    preview = upload_csv(("\n".join(rows) + "\n").encode())
+    monkeypatch.setattr(tabular_models, "_candidate_estimators", lambda _: [("Ridge regression", Ridge())])
+    fold_estimators = []
+
+    def capture_fold_estimators(estimator, features, target, **kwargs):
+        result = sklearn_cross_validate(estimator, features, target, return_estimator=True, **kwargs)
+        fold_estimators.extend(result.pop("estimator"))
+        return result
+
+    monkeypatch.setattr(tabular_models, "cross_validate", capture_fold_estimators)
+
+    response = client.post("/api/v1/model-generator/train", json={
+        "dataset_id": preview.json()["dataset_id"], "target_column": "target", "task": "regression",
+    })
+    assert response.status_code == 200
+    pipeline = tabular_models.get_model(response.json()["model_id"]).pipeline
+    numeric = pipeline.named_steps["preprocessing"].named_transformers_["numeric"]
+    scaler = numeric.named_steps["scaler"]
+    assert scaler.mean_[0] == pytest.approx(x_train["feature"].mean())
+    assert scaler.mean_[0] != pytest.approx(frame["feature"].mean())
+
+    split_indices = KFold(n_splits=5, shuffle=True, random_state=42).split(x_train, y_train)
+    expected_fold_means = [x_train.iloc[fold_train]["feature"].mean() for fold_train, _ in split_indices]
+    actual_fold_means = [
+        fitted.named_steps["preprocessing"].named_transformers_["numeric"].named_steps["scaler"].mean_[0]
+        for fitted in fold_estimators
+    ]
+    assert len(actual_fold_means) == 5
+    assert actual_fold_means == pytest.approx(expected_fold_means)
+    assert actual_fold_means[0] != pytest.approx(x_train["feature"].mean())
+
+
+def test_candidate_failure_is_returned_with_name_and_safe_error(monkeypatch):
+    class BrokenRegressor(BaseEstimator, RegressorMixin):
+        def fit(self, x, y):
+            raise ValueError("sensitive raw row value")
+
+        def predict(self, x):
+            raise AssertionError("failed candidate must never be selected")
+
+    rows = ["feature,target"] + [f"{index},{index * 4}" for index in range(20)]
+    preview = upload_csv(("\n".join(rows) + "\n").encode())
+    monkeypatch.setattr(tabular_models, "_candidate_estimators", lambda _: [("Ridge regression", Ridge()), ("Broken regressor", BrokenRegressor())])
+
+    response = client.post("/api/v1/model-generator/train", json={
+        "dataset_id": preview.json()["dataset_id"], "target_column": "target", "task": "regression",
+    })
+    assert response.status_code == 200
+    failure = response.json()["candidate_failures"][0]
+    assert failure["name"] == "Broken regressor"
+    assert "sensitive raw row value" not in failure["error"]
+    assert "Candidate training failed" in failure["error"]
+
+
+def test_all_candidate_failures_have_structured_safe_details(monkeypatch):
+    class BrokenRegressor(BaseEstimator, RegressorMixin):
+        def fit(self, x, y):
+            raise ValueError("private dataset value")
+
+        def predict(self, x):
+            raise AssertionError("failed candidate must not be selected")
+
+    rows = ["feature,target"] + [f"{index},{index * 4}" for index in range(20)]
+    preview = upload_csv(("\n".join(rows) + "\n").encode())
+    monkeypatch.setattr(tabular_models, "_candidate_estimators", lambda _: [("Broken regressor A", BrokenRegressor()), ("Broken regressor B", BrokenRegressor())])
+
+    response = client.post("/api/v1/model-generator/train", json={
+        "dataset_id": preview.json()["dataset_id"], "target_column": "target", "task": "regression",
+    })
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "CANDIDATE_TRAINING_FAILED"
+    failures = response.json()["error"]["details"]["candidate_failures"]
+    assert [failure["name"] for failure in failures] == ["Broken regressor A", "Broken regressor B"]
+    assert all("private dataset value" not in failure["error"] for failure in failures)
+
+
+def test_candidate_programming_defect_is_not_reported_as_user_data_failure(monkeypatch):
+    class DefectiveRegressor(BaseEstimator, RegressorMixin):
+        def fit(self, x, y):
+            raise RuntimeError("implementation defect")
+
+        def predict(self, x):
+            raise AssertionError("defective estimator must not be selected")
+
+    rows = ["feature,target"] + [f"{index},{index * 4}" for index in range(20)]
+    preview = upload_csv(("\n".join(rows) + "\n").encode())
+    monkeypatch.setattr(tabular_models, "_candidate_estimators", lambda _: [("Defective regressor", DefectiveRegressor())])
+
+    with pytest.raises(RuntimeError, match="implementation defect"):
+        tabular_models.train_model(preview.json()["dataset_id"], "target", "regression")
 
 
 def test_category_preprocessing_is_fitted_on_training_rows_only():

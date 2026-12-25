@@ -19,7 +19,7 @@ from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, mean_squared_error, r2_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_validate, train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 
 Task = Literal["classification", "regression"]
@@ -35,6 +35,14 @@ MAX_PREDICTION_PREVIEW = 100
 
 class ModelInputError(ValueError):
     """A user-correctable CSV or training configuration issue."""
+
+
+class CandidateTrainingError(ModelInputError):
+    """Raised when every candidate fails for an expected data/configuration reason."""
+
+    def __init__(self, failures: list[dict[str, str]]):
+        self.candidate_failures = failures
+        super().__init__("No candidate model could train. Review the candidate failure details.")
 
 
 @dataclass
@@ -131,10 +139,13 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _make_preprocessor(features: pd.DataFrame) -> ColumnTransformer:
+def _make_preprocessor(features: pd.DataFrame, *, scale_numeric: bool = False) -> ColumnTransformer:
     numeric_columns = [name for name in features.columns if pd.api.types.is_numeric_dtype(features[name])]
     categorical_columns = [name for name in features.columns if name not in numeric_columns]
-    numeric = Pipeline([("imputer", SimpleImputer(strategy="median"))])
+    numeric_steps = [("imputer", SimpleImputer(strategy="median"))]
+    if scale_numeric:
+        numeric_steps.append(("scaler", StandardScaler(with_mean=False)))
+    numeric = Pipeline(numeric_steps)
     categorical = Pipeline([
         ("imputer", SimpleImputer(strategy="most_frequent")),
         ("one_hot", OneHotEncoder(handle_unknown="ignore")),
@@ -259,7 +270,8 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         scoring = "neg_root_mean_squared_error"
         primary_metric = "rmse"
     for name, estimator in _candidate_estimators(task):
-        pipeline = Pipeline([("preprocessing", _make_preprocessor(x_train)), ("model", estimator)])
+        scale_numeric = isinstance(estimator, (LogisticRegression, Ridge))
+        pipeline = Pipeline([("preprocessing", _make_preprocessor(x_train, scale_numeric=scale_numeric)), ("model", estimator)])
         try:
             cv_result = cross_validate(
                 pipeline, x_train, y_train, cv=splitter, scoring=scoring,
@@ -272,13 +284,21 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
                 rmse_values = -values
                 metrics = {"rmse": float(np.mean(rmse_values)), "rmse_std": float(np.std(rmse_values))}
             # Refit the selected candidate later, after CV has selected it.
-            comparison.append({"name": name, "metrics": metrics})
+            comparison.append({"name": name, "status": "success", "metrics": metrics, "error": None})
             fitted[name] = pipeline
-        except (ValueError, TypeError, ArithmeticError) as exc:
-            failures.append(f"{name}: {str(exc)[:180]}")
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            safe_error = "Candidate training failed; check feature values and preprocessing compatibility."
+            failures.append(f"{name}: {safe_error}")
+            comparison.append({"name": name, "status": "failed", "metrics": {}, "error": safe_error})
     if not comparison:
         raise ModelInputError("No baseline model could train on these columns. Check for unsupported or unusable values. " + " ".join(failures))
-    best = max(comparison, key=lambda item: item["metrics"][primary_metric]) if task == "classification" else min(comparison, key=lambda item: item["metrics"][primary_metric])
+    successful = [item for item in comparison if item["status"] == "success"]
+    if not successful:
+        raise CandidateTrainingError([
+            {"name": item["name"], "error": item["error"]}
+            for item in comparison if item["status"] == "failed"
+        ])
+    best = max(successful, key=lambda item: item["metrics"][primary_metric]) if task == "classification" else min(successful, key=lambda item: item["metrics"][primary_metric])
     try:
         chosen_pipeline = fitted[best["name"]]
         chosen_pipeline.fit(x_train, y_train)
@@ -320,6 +340,7 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         "beats_dummy": beat_dummy,
         "warning": None if beat_dummy else "The selected model did not beat the dummy baseline on the held-out test set. Treat it as a baseline, not a useful predictive model.",
         "comparison": comparison,
+        "candidate_failures": [{"name": item["name"], "error": item["error"]} for item in comparison if item["status"] == "failed"],
         "test_prediction_preview": samples,
         "prediction_preview_count": len(samples),
         "note": "Candidates are selected using cross-validation on training data only. The held-out test set was used once to report the selected model and dummy baseline. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",

@@ -27,6 +27,13 @@ async def _read_csv(file: UploadFile) -> tuple[bytes, str]:
 
 
 def _input_error(exc: tabular_models.ModelInputError) -> AppError:
+    if isinstance(exc, tabular_models.CandidateTrainingError):
+        return AppError(
+            422,
+            "CANDIDATE_TRAINING_FAILED",
+            str(exc),
+            details={"candidate_failures": exc.candidate_failures},
+        )
     message = str(exc)
     if "not found" in message.lower() or "cache is full" in message.lower():
         return AppError(404, "MODEL_RESOURCE_EXPIRED", message)
