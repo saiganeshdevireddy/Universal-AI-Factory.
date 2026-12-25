@@ -7,3 +7,41 @@ export async function getApiStatus(): Promise<ApiStatus> {
   if (!response.ok) throw new Error(`API returned ${response.status}`)
   return response.json() as Promise<ApiStatus>
 }
+
+export const modelGeneratorBaseUrl = `${baseUrl}/api/v1/model-generator`
+const modelApiBase = modelGeneratorBaseUrl
+export type DatasetPreview = { dataset_id: string; filename: string; row_count: number; columns: { name: string; dtype: string; missing_values: number; distinct_values: number }[]; preview_rows: Record<string, unknown>[] }
+export type TrainingResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; target_column: string; dataset_rows: number; train_rows: number; test_rows: number; primary_metric: string; best_metrics: Record<string, number>; dummy_metrics: Record<string, number>; comparison: { name: string; metrics: Record<string, number> }[]; test_prediction_preview: { actual: unknown; predicted: unknown }[]; note: string }
+export type PredictionResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; prediction_count: number; predictions: unknown[]; preview_limited: boolean }
+
+async function readApiError(response: Response): Promise<Error> {
+  let message = `Request failed (${response.status})`
+  try { const body = await response.json() as { error?: { message?: string } }; message = body.error?.message ?? message } catch { /* Preserve status message for non-JSON errors. */ }
+  return new Error(message)
+}
+
+export async function previewDataset(file: File): Promise<DatasetPreview> {
+  const form = new FormData(); form.append('file', file)
+  const response = await fetch(`${modelApiBase}/datasets/preview`, { method: 'POST', body: form })
+  if (!response.ok) throw await readApiError(response)
+  return response.json() as Promise<DatasetPreview>
+}
+
+export async function trainTabularModel(datasetId: string, targetColumn: string, task: 'classification' | 'regression'): Promise<TrainingResult> {
+  const response = await fetch(`${modelApiBase}/train`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataset_id: datasetId, target_column: targetColumn, task }) })
+  if (!response.ok) throw await readApiError(response)
+  return response.json() as Promise<TrainingResult>
+}
+
+export async function downloadGeneratedModel(modelId: string): Promise<Blob> {
+  const response = await fetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/download`)
+  if (!response.ok) throw await readApiError(response)
+  return response.blob()
+}
+
+export async function predictWithGeneratedModel(modelId: string, file: File): Promise<PredictionResult> {
+  const form = new FormData(); form.append('file', file)
+  const response = await fetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/predict`, { method: 'POST', body: form })
+  if (!response.ok) throw await readApiError(response)
+  return response.json() as Promise<PredictionResult>
+}
