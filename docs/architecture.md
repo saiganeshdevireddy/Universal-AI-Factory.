@@ -13,7 +13,7 @@
 - `GET /api/v1/status`: API version and integration readiness.
 - `/api/v1/projects`: explicitly returns `501` until authenticated persistence is implemented.
 - `POST /api/v1/model-generator/datasets/preview`: validates a bounded CSV and caches up to three parsed datasets in process memory.
-- `POST /api/v1/model-generator/train`: makes a deterministic holdout split, fits preprocessing inside candidate pipelines on the training split only, compares candidates to a dummy baseline, and caches the best fitted pipeline. At most three models remain in memory.
+- `POST /api/v1/model-generator/train`: makes a deterministic holdout split, selects candidates with stratified (classification) or ordinary (regression) cross-validation on training rows only, then uses the untouched test split once to report the selected model and dummy baseline. Classification selection uses mean balanced accuracy; regression selection uses mean RMSE. The selected pipeline is refit on all training rows and cached. If it does not beat the dummy on the test report, the response includes a warning. CV fold count is capped at five and reduced to the smallest training class count; configurations with fewer than two examples per class cannot be cross-validated. At most three models remain in memory.
 - `GET /api/v1/model-generator/models/{id}/download`: serializes only a pipeline trained by this process.
 - `POST /api/v1/model-generator/models/{id}/predict`: predicts from a bounded CSV using a process-owned model ID. No endpoint loads a model file supplied by a user.
 - Future AI/model/app workflows must return provider-backed results and job state. Until then, UI surfaces explain the integration status and do not invent outputs.

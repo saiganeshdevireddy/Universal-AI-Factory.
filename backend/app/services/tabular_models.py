@@ -17,7 +17,7 @@ from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, mean_squared_error, r2_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import KFold, StratifiedKFold, cross_validate, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
@@ -238,40 +238,69 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         dummy = DummyRegressor(strategy="mean")
     try:
         dummy.fit(x_train, y_train)
-        dummy_metrics = _metric_report(task, y_test.to_numpy(), dummy.predict(x_test))
     except (ValueError, TypeError) as exc:
         raise ModelInputError(f"Could not fit the dummy baseline: {exc}") from exc
 
     comparison = []
     fitted: dict[str, Pipeline] = {}
     failures = []
+    if task == "classification":
+        fold_count = min(5, min(Counter(y_train.tolist()).values()))
+        if fold_count < 2:
+            raise ModelInputError("Cross-validation needs at least 2 training examples in every class. Add more rows for the rarest class.")
+        splitter = StratifiedKFold(n_splits=fold_count, shuffle=True, random_state=42)
+        scoring = "balanced_accuracy"
+        primary_metric = "balanced_accuracy"
+    else:
+        fold_count = min(5, len(y_train))
+        if fold_count < 2:
+            raise ModelInputError("Cross-validation needs at least 2 training rows. Add more rows to this dataset.")
+        splitter = KFold(n_splits=fold_count, shuffle=True, random_state=42)
+        scoring = "neg_root_mean_squared_error"
+        primary_metric = "rmse"
     for name, estimator in _candidate_estimators(task):
         pipeline = Pipeline([("preprocessing", _make_preprocessor(x_train)), ("model", estimator)])
         try:
-            pipeline.fit(x_train, y_train)
-            metrics = _metric_report(task, y_test.to_numpy(), pipeline.predict(x_test))
+            cv_result = cross_validate(
+                pipeline, x_train, y_train, cv=splitter, scoring=scoring,
+                error_score="raise", return_train_score=False,
+            )
+            values = cv_result["test_score"]
+            if task == "classification":
+                metrics = {"balanced_accuracy": float(np.mean(values)), "balanced_accuracy_std": float(np.std(values))}
+            else:
+                rmse_values = -values
+                metrics = {"rmse": float(np.mean(rmse_values)), "rmse_std": float(np.std(rmse_values))}
+            # Refit the selected candidate later, after CV has selected it.
             comparison.append({"name": name, "metrics": metrics})
             fitted[name] = pipeline
         except (ValueError, TypeError, ArithmeticError) as exc:
             failures.append(f"{name}: {str(exc)[:180]}")
     if not comparison:
         raise ModelInputError("No baseline model could train on these columns. Check for unsupported or unusable values. " + " ".join(failures))
-    primary_metric = "accuracy" if task == "classification" else "rmse"
     best = max(comparison, key=lambda item: item["metrics"][primary_metric]) if task == "classification" else min(comparison, key=lambda item: item["metrics"][primary_metric])
+    try:
+        chosen_pipeline = fitted[best["name"]]
+        chosen_pipeline.fit(x_train, y_train)
+        chosen_test_predictions = chosen_pipeline.predict(x_test)
+        dummy_test_predictions = dummy.predict(x_test)
+        best_test_metrics = _metric_report(task, y_test.to_numpy(), chosen_test_predictions)
+        dummy_test_metrics = _metric_report(task, y_test.to_numpy(), dummy_test_predictions)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        raise ModelInputError(f"Could not evaluate the selected model on the held-out test set: {exc}") from exc
     model_id = str(uuid4())
     model_entry = ModelEntry(
-        pipeline=fitted[best["name"]],
+        pipeline=chosen_pipeline,
         feature_columns=[str(column) for column in features.columns],
         target_column=target_column,
         task=task,
         model_name=best["name"],
     )
     _store_model(model_id, model_entry)
-    comparison.append({"name": "Dummy baseline", "metrics": dummy_metrics})
-    best_predictions = model_entry.pipeline.predict(x_test)
+    beat_dummy = best_test_metrics[primary_metric] > dummy_test_metrics[primary_metric] if task == "classification" else best_test_metrics[primary_metric] < dummy_test_metrics[primary_metric]
     samples = [
         {"actual": _json_safe(actual), "predicted": _json_safe(predicted)}
-        for actual, predicted in zip(y_test.to_numpy()[:MAX_PREDICTION_PREVIEW], best_predictions[:MAX_PREDICTION_PREVIEW])
+        for actual, predicted in zip(y_test.to_numpy()[:MAX_PREDICTION_PREVIEW], chosen_test_predictions[:MAX_PREDICTION_PREVIEW])
     ]
     return {
         "model_id": model_id,
@@ -283,12 +312,17 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         "test_rows": int(len(x_test)),
         "missing_target_rows": missing_targets,
         "primary_metric": primary_metric,
-        "best_metrics": best["metrics"],
-        "dummy_metrics": dummy_metrics,
+        "best_metrics": best_test_metrics,
+        "dummy_metrics": dummy_test_metrics,
+        "selection_metrics": best["metrics"],
+        "selection_metric": primary_metric,
+        "cross_validation_folds": fold_count,
+        "beats_dummy": beat_dummy,
+        "warning": None if beat_dummy else "The selected model did not beat the dummy baseline on the held-out test set. Treat it as a baseline, not a useful predictive model.",
         "comparison": comparison,
         "test_prediction_preview": samples,
         "prediction_preview_count": len(samples),
-        "note": "Metrics are measured on the held-out test split. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
+        "note": "Candidates are selected using cross-validation on training data only. The held-out test set was used once to report the selected model and dummy baseline. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
     }
 
 

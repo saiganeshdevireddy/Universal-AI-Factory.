@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, train_test_split as sklearn_train_test_split
 from sklearn.pipeline import Pipeline
 
 from app.main import app
@@ -45,11 +45,14 @@ def test_preview_train_compare_download_and_predict():
     result = trained.json()
     assert result["test_rows"] == 5
     assert result["model_name"] in {"Logistic regression", "Random forest classifier"}
-    assert len(result["comparison"]) == 3
+    assert len(result["comparison"]) == 2
+    assert result["selection_metric"] == "balanced_accuracy"
+    assert result["cross_validation_folds"] >= 2
+    assert result["beats_dummy"] is True
     assert "accuracy" in result["best_metrics"]
     assert "accuracy" in result["dummy_metrics"]
     assert len(result["test_prediction_preview"]) == result["test_rows"]
-    assert "held-out test split" in result["note"]
+    assert "held-out test set was used once" in result["note"]
 
     model_id = result["model_id"]
     artifact = client.get(f"/api/v1/model-generator/models/{model_id}/download")
@@ -75,6 +78,38 @@ def test_regression_training_reports_rmse_and_r2():
     assert response.status_code == 200
     assert "rmse" in response.json()["best_metrics"]
     assert "r2" in response.json()["best_metrics"]
+    assert response.json()["selection_metric"] == "rmse"
+
+
+def test_test_labels_cannot_affect_model_selection(monkeypatch):
+    preview = upload_csv(SAMPLE_CSV.read_bytes())
+    dataset_id = preview.json()["dataset_id"]
+    original = tabular_models.train_model(dataset_id, "renewed", "classification")
+
+    def corrupted_test_split(*args, **kwargs):
+        x_train, x_test, y_train, y_test = sklearn_train_test_split(*args, **kwargs)
+        changed = y_test.map({"yes": "no", "no": "yes"})
+        return x_train, x_test, y_train, changed
+
+    monkeypatch.setattr(tabular_models, "train_test_split", corrupted_test_split)
+    with_corrupted_test_labels = tabular_models.train_model(dataset_id, "renewed", "classification")
+
+    assert with_corrupted_test_labels["model_name"] == original["model_name"]
+    assert with_corrupted_test_labels["selection_metrics"] == original["selection_metrics"]
+    assert with_corrupted_test_labels["best_metrics"] != original["best_metrics"]
+
+
+def test_reports_warning_when_selected_model_does_not_beat_dummy(monkeypatch):
+    preview = upload_csv(SAMPLE_CSV.read_bytes())
+
+    def uninformative_test_split(*args, **kwargs):
+        x_train, x_test, y_train, y_test = sklearn_train_test_split(*args, **kwargs)
+        return x_train, x_test, y_train, y_test.map(lambda _: "unseen-test-label")
+
+    monkeypatch.setattr(tabular_models, "train_test_split", uninformative_test_split)
+    result = tabular_models.train_model(preview.json()["dataset_id"], "renewed", "classification")
+    assert result["beats_dummy"] is False
+    assert "did not beat the dummy baseline" in result["warning"]
 
 
 def test_category_preprocessing_is_fitted_on_training_rows_only():

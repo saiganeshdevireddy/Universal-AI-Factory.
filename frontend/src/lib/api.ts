@@ -11,7 +11,7 @@ export async function getApiStatus(): Promise<ApiStatus> {
 export const modelGeneratorBaseUrl = `${baseUrl}/api/v1/model-generator`
 const modelApiBase = modelGeneratorBaseUrl
 export type DatasetPreview = { dataset_id: string; filename: string; row_count: number; columns: { name: string; dtype: string; missing_values: number; distinct_values: number }[]; preview_rows: Record<string, unknown>[] }
-export type TrainingResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; target_column: string; dataset_rows: number; train_rows: number; test_rows: number; primary_metric: string; best_metrics: Record<string, number>; dummy_metrics: Record<string, number>; comparison: { name: string; metrics: Record<string, number> }[]; test_prediction_preview: { actual: unknown; predicted: unknown }[]; note: string }
+export type TrainingResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; target_column: string; dataset_rows: number; train_rows: number; test_rows: number; primary_metric: string; selection_metric: string; selection_metrics: Record<string, number>; cross_validation_folds: number; beats_dummy: boolean; warning: string | null; best_metrics: Record<string, number>; dummy_metrics: Record<string, number>; comparison: { name: string; metrics: Record<string, number> }[]; test_prediction_preview: { actual: unknown; predicted: unknown }[]; note: string }
 export type PredictionResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; prediction_count: number; predictions: unknown[]; preview_limited: boolean }
 
 async function readApiError(response: Response): Promise<Error> {

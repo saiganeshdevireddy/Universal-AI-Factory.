@@ -7,7 +7,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks() })
 const apiStatus = { service: 'test', api_version: 'v1', integrations: { supabase: 'not_configured', ai_generation: 'not_implemented' } }
 const json = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
 const samplePreview = { dataset_id: 'dataset-1', filename: 'sample.csv', row_count: 24, columns: [{ name: 'age', dtype: 'int64', missing_values: 0, distinct_values: 20 }, { name: 'renewed', dtype: 'object', missing_values: 0, distinct_values: 2 }], preview_rows: [{ age: 22, renewed: 'no' }, { age: 24, renewed: 'yes' }] }
-const trainingResult = { model_id: 'model-1', model_name: 'Logistic regression', task: 'classification', target_column: 'renewed', dataset_rows: 24, train_rows: 19, test_rows: 5, primary_metric: 'accuracy', best_metrics: { accuracy: 0.8, balanced_accuracy: 0.8, f1_macro: 0.8 }, dummy_metrics: { accuracy: 0.4, balanced_accuracy: 0.5, f1_macro: 0.2857 }, comparison: [{ name: 'Logistic regression', metrics: { accuracy: 0.8, balanced_accuracy: 0.8, f1_macro: 0.8 } }, { name: 'Dummy baseline', metrics: { accuracy: 0.4, balanced_accuracy: 0.5, f1_macro: 0.2857 } }], test_prediction_preview: [{ actual: 'yes', predicted: 'yes' }, { actual: 'no', predicted: 'yes' }], note: 'Metrics are measured on the held-out test split. Models are kept in memory.' }
+const trainingResult = { model_id: 'model-1', model_name: 'Logistic regression', task: 'classification', target_column: 'renewed', dataset_rows: 24, train_rows: 19, test_rows: 5, primary_metric: 'balanced_accuracy', selection_metric: 'balanced_accuracy', selection_metrics: { balanced_accuracy: 0.8, balanced_accuracy_std: 0.1 }, cross_validation_folds: 5, beats_dummy: true, warning: null, best_metrics: { accuracy: 0.8, balanced_accuracy: 0.8, f1_macro: 0.8 }, dummy_metrics: { accuracy: 0.4, balanced_accuracy: 0.5, f1_macro: 0.2857 }, comparison: [{ name: 'Logistic regression', metrics: { balanced_accuracy: 0.8, balanced_accuracy_std: 0.1 } }, { name: 'Random forest classifier', metrics: { balanced_accuracy: 0.7, balanced_accuracy_std: 0.2 } }], test_prediction_preview: [{ actual: 'yes', predicted: 'yes' }, { actual: 'no', predicted: 'yes' }], note: 'Candidates are selected using cross-validation on training data only. The held-out test set was used once.' }
 
 describe('dashboard navigation and interactions', () => {
   it('renders overview and navigates to the existing model generator page', () => {
@@ -38,7 +38,7 @@ describe('dashboard navigation and interactions', () => {
     fireEvent.change(screen.getByLabelText(/target column/i), { target: { value: 'renewed' } })
     fireEvent.click(screen.getByRole('button', { name: /train and compare baselines/i }))
     expect(await screen.findByRole('heading', { name: /logistic regression/i })).toBeInTheDocument()
-    expect(screen.getByText(/dummy baseline/i)).toBeInTheDocument()
+    expect(screen.getAllByText(/dummy baseline/i).length).toBeGreaterThan(0)
     expect(screen.getByText(/held-out test predictions/i)).toBeInTheDocument()
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/model-generator/train'))).toBe(true)
     fireEvent.change(screen.getByLabelText(/prediction csv/i), { target: { files: [new File(['age,renewed\n28,yes'], 'new.csv', { type: 'text/csv' })] } })
