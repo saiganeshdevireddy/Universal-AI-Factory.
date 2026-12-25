@@ -67,10 +67,30 @@ npm run build
 
 This separate project/storage scaffold is not needed by the local tabular model generator. The generator does not read Supabase settings, call Supabase, or send dataset/model data outside the local API.
 
-Copy `backend/.env.example` to `backend/.env` and provide a Supabase project URL and **server-side** key. Never put a Supabase service role key in frontend variables. For a client-facing browser integration, use the anon/publishable key with Supabase Row Level Security enabled; this foundation keeps data access server-side. Apply `backend/supabase/migrations/0001_initial_schema.sql` to your Supabase project. The SQL creates profiles, projects, and a private project-assets bucket with RLS policies.
+Copy both environment templates:
 
-Without Supabase credentials, the API stays available and reports the integration as unconfigured. Project persistence and storage are not silently replaced with fake AI or cloud results.
+```powershell
+Copy-Item backend/.env.example backend/.env
+Copy-Item frontend/.env.example frontend/.env
+```
+
+Set the same Supabase project URL in both files. Set `SUPABASE_ANON_KEY` in the backend file and `VITE_SUPABASE_ANON_KEY` in the frontend file to the project's anon/publishable key. Do not use or expose a service role key. The backend verifies each user's Supabase Auth access token and creates a request-scoped Supabase client with the anon key and that user's bearer token, so Postgres RLS applies to project queries.
+
+In Supabase Auth, enable the Email provider and add `http://localhost:5173` to the allowed redirect URLs for local development. Restart Vite and the backend after saving the environment files.
+
+Apply migrations in order from the Supabase SQL Editor or your own Supabase migration workflow:
+
+1. `backend/supabase/migrations/0001_initial_schema.sql`
+2. `backend/supabase/migrations/0002_auth_project_policies.sql`
+
+This repository does not apply migrations to your Supabase project. The second migration backfills existing auth profiles, adds update timestamps, restricts profile column updates to `display_name` and `avatar_url`, and adds owner-only update/delete policies for stored project assets.
+
+Without Supabase credentials, the frontend shows a setup message and project routes return a configuration error; project data is never replaced with local storage or sample projects.
+
+## Manual two-account isolation check
+
+After configuring Supabase and applying both migrations, open two separate browser profiles and sign up as Account A and Account B. Create one project under each account. Confirm each Projects page lists only its own project. In Account B's browser DevTools Network panel, inspect an authenticated project request and use its request pattern to try Account A's project ID with Account B's token for `GET`, `PUT`, and `DELETE`. Expected: `GET` and `PUT` return `404`, `DELETE` returns `404`, and Account A's project remains unchanged. Repeat in the other direction. Keep access tokens in the browser only; do not paste them into source files, issue trackers, or chat. **RLS isolation is not verified until this procedure is run against the configured Supabase project.**
 
 ## Current scope
 
-The dashboard navigation, browser-local project workspace from the foundation branch, API health check, versioned API, configuration, structured errors, CORS, optional Supabase scaffolding, and local tabular model training are included. This model generator uses no Supabase or external AI APIs. Model generation beyond tabular baselines, model analysis, and app deployment remain incomplete.
+The dashboard includes Supabase sign-up/login/logout and session restore, protected pages, authenticated owner-scoped project CRUD, API health/versioning and the local tabular model workflow. Model generation beyond tabular baselines, model analysis, and app deployment remain incomplete.

@@ -1,11 +1,17 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { Session } from '@supabase/supabase-js'
 import App from './App'
 
-afterEach(() => { cleanup(); vi.restoreAllMocks() })
+const authMocks = vi.hoisted(() => ({ getSession: vi.fn(), signInWithPassword: vi.fn(), signUp: vi.fn(), signOut: vi.fn(), onAuthStateChange: vi.fn() }))
+vi.mock('./lib/supabase', () => ({ supabase: { auth: authMocks }, supabaseConfigured: true }))
+const session = { access_token: 'test-access-token', token_type: 'bearer', expires_in: 3600, expires_at: 9999999999, refresh_token: 'refresh', user: { id: 'user-1', app_metadata: {}, user_metadata: { display_name: 'Avery Example' }, aud: 'authenticated', created_at: '2025-01-01', email: 'avery@example.test' } } as Session
+beforeEach(() => { authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null })); authMocks.signInWithPassword.mockResolvedValue({ data: { session }, error: null }); authMocks.signUp.mockResolvedValue({ data: { session: null }, error: null }); authMocks.signOut.mockResolvedValue({ error: null }); authMocks.onAuthStateChange.mockReturnValue({ data: { subscription: { unsubscribe: vi.fn() } } }) })
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.clearAllMocks() })
 
 const apiStatus = { service: 'test', api_version: 'v1', integrations: { supabase: 'not_configured', ai_generation: 'not_implemented' } }
-const json = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
+const json = (body: unknown, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => JSON.parse(JSON.stringify(body)) as unknown })
 const samplePreview = { dataset_id: 'dataset-1', filename: 'sample.csv', row_count: 24, columns: [{ name: 'age', dtype: 'int64', missing_values: 0, distinct_values: 20 }, { name: 'renewed', dtype: 'object', missing_values: 0, distinct_values: 2 }], preview_rows: [{ age: 22, renewed: 'no' }, { age: 24, renewed: 'yes' }] }
 const intelligenceResult = { dataset_id: 'dataset-1', filename: 'sample.csv', row_count: 24, column_count: 2, quality: { duplicate_rows: 0, missing_cells: 0, total_cells: 48, complete_rows: 24, missing_percent: 0 }, columns: [], warnings: [] }
 const trainingResult = {
@@ -31,19 +37,21 @@ const regressionResult = {
 }
 
 describe('dashboard navigation and interactions', () => {
-  it('renders overview and navigates to the existing model generator page', () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(apiStatus)))
+  it('renders overview and navigates to the existing model generator page', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/api/v1/status') ? json(apiStatus) : json([])))
     render(<App />)
-    expect(screen.getByRole('heading', { name: /good morning/i })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: /welcome, avery/i })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
     expect(screen.getByRole('heading', { name: /ai model generator/i })).toBeInTheDocument()
     expect(screen.getByLabelText(/dataset csv/i)).toBeInTheDocument()
   })
 
   it('uploads a CSV, previews it and shows trained metrics and held-out predictions', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.endsWith('/api/v1/status')) return json(apiStatus)
+      if (url.endsWith('/api/v1/projects')) return json([])
       if (url.endsWith('/datasets/preview')) return json(samplePreview)
       if (url.endsWith('/datasets/dataset-1/intelligence')) return json(intelligenceResult)
       if (url.endsWith('/model-generator/train')) return json(trainingResult)
@@ -52,6 +60,7 @@ describe('dashboard navigation and interactions', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
     fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
     fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['age,renewed\n22,no'], 'sample.csv', { type: 'text/csv' })] } })
     fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
@@ -80,11 +89,14 @@ describe('dashboard navigation and interactions', () => {
   })
 
   it('shows CSV validation errors returned by the API', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/api/v1/status')
       ? json(apiStatus)
+      : String(input).endsWith('/api/v1/projects') ? json([])
       : json({ error: { code: 'INVALID_MODEL_INPUT', message: 'Target column has 3 missing values.' } }, 422))
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
     fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
     fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['x,y'], 'data.csv', { type: 'text/csv' })] } })
     fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
@@ -93,9 +105,11 @@ describe('dashboard navigation and interactions', () => {
   })
 
   it('shows structured failures when every candidate model fails', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.endsWith('/api/v1/status')) return json(apiStatus)
+      if (url.endsWith('/api/v1/projects')) return json([])
       if (url.endsWith('/datasets/preview')) return json(samplePreview)
       return json({ error: {
         code: 'CANDIDATE_TRAINING_FAILED',
@@ -105,6 +119,7 @@ describe('dashboard navigation and interactions', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
     fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
     fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['feature,target\n1,2'], 'data.csv', { type: 'text/csv' })] } })
     fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
@@ -115,15 +130,18 @@ describe('dashboard navigation and interactions', () => {
   })
 
   it('renders regression evaluation metrics without a confusion matrix', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.endsWith('/api/v1/status')) return json(apiStatus)
+      if (url.endsWith('/api/v1/projects')) return json([])
       if (url.endsWith('/datasets/preview')) return json(samplePreview)
       if (url.endsWith('/datasets/dataset-1/intelligence')) return json(intelligenceResult)
       return json(regressionResult)
     })
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
     fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
     fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['size,price\n1,2'], 'data.csv', { type: 'text/csv' })] } })
     fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
@@ -141,15 +159,91 @@ describe('dashboard navigation and interactions', () => {
     expect(screen.queryByRole('heading', { name: /confusion matrix/i })).not.toBeInTheDocument()
   })
 
-  it('keeps the existing local project workspace interactions on main', () => {
-    localStorage.clear()
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+})
+
+describe('authentication and protected dashboard', () => {
+  it('keeps dashboard pages protected when signed out', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session: null }, error: null }))
     render(<App />)
-    fireEvent.click(screen.getByRole('button', { name: /projects/i }))
-    fireEvent.click(screen.getByRole('button', { name: /new project/i }))
-    fireEvent.change(screen.getByLabelText(/project name/i), { target: { value: 'Test workspace' } })
+    expect(await screen.findByRole('heading', { name: /welcome back/i })).toBeInTheDocument()
+    expect(screen.queryByRole('navigation', { name: /main navigation/i })).not.toBeInTheDocument()
+  })
+
+  it('offers sign-up and submits login through Supabase Auth', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session: null }, error: null }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome back/i })
+    fireEvent.change(screen.getByLabelText(/email address/i), { target: { value: 'avery@example.test' } })
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: 'test-password' } })
+    fireEvent.click(screen.getByRole('button', { name: /sign in/i }))
+    await waitFor(() => expect(authMocks.signInWithPassword).toHaveBeenCalledWith({ email: 'avery@example.test', password: 'test-password' }))
+    fireEvent.click(screen.getByRole('button', { name: /create an account/i }))
+    expect(screen.getByRole('heading', { name: /create your account/i })).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText(/display name/i), { target: { value: 'Avery Example' } })
+    fireEvent.change(screen.getByLabelText(/email address/i), { target: { value: 'avery@example.test' } })
+    fireEvent.change(screen.getByLabelText(/password/i), { target: { value: 'test-password' } })
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }))
+    await waitFor(() => expect(authMocks.signUp).toHaveBeenCalledWith(expect.objectContaining({ email: 'avery@example.test', password: 'test-password' })))
+  })
+
+  it('restores a session and shows the real account without placeholder data', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('/api/v1/status')
+      ? json({ service: 'test', api_version: 'v1', integrations: { supabase: 'configured', ai_generation: 'not_implemented' } })
+      : json([])))
+    render(<App />)
+    expect(await screen.findByRole('heading', { name: /welcome, avery/i })).toBeInTheDocument()
+    expect(screen.getByText('avery@example.test')).toBeInTheDocument()
+    expect(screen.queryByText(/jordan davis|AI credits renew|0 \/ 100/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/no projects yet/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /sign out/i }))
+    expect(await screen.findByRole('heading', { name: /welcome back/i })).toBeInTheDocument()
+    expect(authMocks.signOut).toHaveBeenCalled()
+  })
+})
+
+describe('persistent project workspace', () => {
+  it('creates, edits and deletes projects through authenticated API requests', async () => {
+    authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
+    const projects: Record<string, unknown>[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url.endsWith('/api/v1/status')) return json({ service: 'test', api_version: 'v1', integrations: { supabase: 'configured', ai_generation: 'not_implemented' } })
+      if (url.endsWith('/api/v1/projects') && method === 'GET') return json(projects)
+      if (url.endsWith('/api/v1/projects') && method === 'POST') {
+        const inputProject = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const project = { id: 'project-1', owner_id: 'user-1', ...inputProject, created_at: '2025-01-01T00:00:00Z', updated_at: '2025-01-01T00:00:00Z' }
+        projects.push(project); return json(project, 201)
+      }
+      if (url.endsWith('/api/v1/projects/project-1') && method === 'GET') return json(projects[0] ?? {}, projects.length ? 200 : 404)
+      if (url.endsWith('/api/v1/projects/project-1') && method === 'PUT') {
+        const updated = { ...projects[0], ...JSON.parse(String(init?.body)), updated_at: '2025-02-01T00:00:00Z' }
+        projects[0] = updated; return json(updated)
+      }
+      if (url.endsWith('/api/v1/projects/project-1') && method === 'DELETE') { projects.splice(0); return { ok: true, status: 204, json: async () => undefined } }
+      return json({ error: { message: 'not found' } }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /^projects$/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /new project/i }))
+    fireEvent.change(screen.getByLabelText(/project name/i), { target: { value: 'My model project' } })
+    fireEvent.change(screen.getByLabelText(/description/i), { target: { value: 'First project' } })
     fireEvent.click(screen.getByRole('button', { name: /create project/i }))
-    expect(screen.getByRole('heading', { name: 'Test workspace' })).toBeInTheDocument()
-    expect(localStorage.getItem('uaf-projects')).toContain('Test workspace')
+    expect(await screen.findByRole('heading', { name: 'My model project' })).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes('/api/v1/projects') && (init as RequestInit)?.headers && JSON.stringify((init as RequestInit).headers).includes('test-access-token'))).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: /my model project/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /edit project/i }))
+    fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'Updated model project' } })
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }))
+    expect(await screen.findByRole('heading', { name: 'Updated model project' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /delete project/i }))
+    fireEvent.click(screen.getByRole('button', { name: /confirm delete/i }))
+    expect(await screen.findByText(/no projects yet/i)).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes('/project-1') && (init as RequestInit)?.method === 'DELETE')).toBe(true)
   })
 })
