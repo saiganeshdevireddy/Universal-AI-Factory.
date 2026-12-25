@@ -4,8 +4,9 @@ from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import FileResponse, Response
 
 from app.core.errors import AppError
+from app.models.dataset_intelligence import DatasetIntelligenceResponse
 from app.models.model_generator import TrainModelRequest, TrainModelResponse
-from app.services import tabular_models
+from app.services import dataset_intelligence, tabular_models
 
 router = APIRouter()
 SAMPLE_CSV_PATH = Path(__file__).parents[3] / "samples" / "tabular_sample.csv"
@@ -63,6 +64,14 @@ async def preview_dataset(file: UploadFile = File(...)) -> dict:
         raise _input_error(exc) from exc
     finally:
         await file.close()
+
+
+@router.post("/datasets/{dataset_id}/intelligence", response_model=DatasetIntelligenceResponse)
+def analyze_dataset(dataset_id: str) -> dict:
+    try:
+        return dataset_intelligence.analyze_dataset(dataset_id)
+    except tabular_models.ModelInputError as exc:
+        raise _input_error(exc) from exc
 
 
 @router.get("/sample")
