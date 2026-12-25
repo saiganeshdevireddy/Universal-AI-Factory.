@@ -16,7 +16,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, mean_squared_error, r2_score
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score, mean_absolute_error, mean_squared_error, precision_score, recall_score, r2_score
 from sklearn.model_selection import KFold, StratifiedKFold, cross_validate, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -43,6 +43,17 @@ class CandidateTrainingError(ModelInputError):
     def __init__(self, failures: list[dict[str, str]]):
         self.candidate_failures = failures
         super().__init__("No candidate model could train. Review the candidate failure details.")
+
+
+class CandidateEvaluationError(ModelInputError):
+    """The CV-selected model could not produce a safe held-out evaluation report."""
+
+    def __init__(self, selected_model_name: str, selection_metric: str, selection_value: float, failures: list[dict[str, str]]):
+        self.selected_model_name = selected_model_name
+        self.selection_metric = selection_metric
+        self.selection_value = selection_value
+        self.candidate_failures = failures
+        super().__init__("The cross-validation-selected model could not be evaluated on the held-out split.")
 
 
 @dataclass
@@ -170,17 +181,37 @@ def _candidate_estimators(task: Task) -> list[tuple[str, Any]]:
     ]
 
 
-def _metric_report(task: Task, actual: np.ndarray, predicted: np.ndarray) -> dict[str, float]:
+def _metric_report(task: Task, actual: np.ndarray, predicted: np.ndarray, class_labels: list[Any] | None = None) -> dict[str, Any]:
     if task == "classification":
-        return {
+        labels = class_labels or list(pd.unique(np.concatenate((actual, predicted))))
+        metrics = {
             "accuracy": float(accuracy_score(actual, predicted)),
             "balanced_accuracy": float(balanced_accuracy_score(actual, predicted)),
-            "f1_macro": float(f1_score(actual, predicted, average="macro", zero_division=0)),
+            "precision": float(precision_score(actual, predicted, labels=labels, average="macro", zero_division=0)),
+            "recall": float(recall_score(actual, predicted, labels=labels, average="macro", zero_division=0)),
+            "f1_score": float(f1_score(actual, predicted, labels=labels, average="macro", zero_division=0)),
+            "class_labels": [_json_safe(label) for label in labels],
+            "confusion_matrix": confusion_matrix(actual, predicted, labels=labels).astype(int).tolist(),
         }
-    return {
-        "rmse": float(math.sqrt(mean_squared_error(actual, predicted))),
-        "r2": float(r2_score(actual, predicted)) if len(actual) > 1 else 0.0,
-    }
+    else:
+        actual_values = np.asarray(actual, dtype=float)
+        predicted_values = np.asarray(predicted, dtype=float)
+        with np.errstate(over="ignore", invalid="ignore"):
+            residuals = actual_values - predicted_values
+            absolute_error_sum = np.sum(np.abs(residuals))
+            squared_error_sum = np.sum(np.square(residuals))
+            centered_actual = actual_values - np.mean(actual_values)
+            total_sum_of_squares = np.sum(np.square(centered_actual))
+        if not np.isfinite(actual_values).all() or not np.isfinite(predicted_values).all() or not np.isfinite(residuals).all() or not np.isfinite([absolute_error_sum, squared_error_sum, total_sum_of_squares]).all():
+            raise ModelInputError("Evaluation produced a non-finite metric. Check for extreme numeric values and rescale the target data.")
+        with np.errstate(over="ignore", invalid="ignore"):
+            mae = float(mean_absolute_error(actual, predicted))
+            mse = float(mean_squared_error(actual, predicted))
+            r2 = float(r2_score(actual, predicted)) if len(actual) > 1 else 0.0
+        metrics = {"mae": mae, "mse": mse, "rmse": float(math.sqrt(mse)), "r2": r2}
+    if any(isinstance(value, (float, np.floating)) and not math.isfinite(float(value)) for value in metrics.values()):
+        raise ModelInputError("Evaluation produced a non-finite metric. Check for extreme numeric values and rescale the target data.")
+    return metrics
 
 
 def _lookup_dataset(dataset_id: str) -> DatasetEntry:
@@ -227,6 +258,9 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         target = pd.to_numeric(frame[target_column], errors="coerce")
         if target.isna().any() or not np.isfinite(target.to_numpy(dtype=float)).all():
             raise ModelInputError("Regression target must contain only finite numeric values and no missing values.")
+        safe_target_magnitude = math.sqrt(np.finfo(np.float64).max / (4 * len(target)))
+        if float(np.max(np.abs(target.to_numpy(dtype=float)))) > safe_target_magnitude:
+            raise ModelInputError("Regression target magnitude is too large for safe evaluation. Rescale target values and try again.")
     else:
         target = frame[target_column]
         class_counts = Counter(target.tolist())
@@ -252,8 +286,9 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
     except (ValueError, TypeError) as exc:
         raise ModelInputError(f"Could not fit the dummy baseline: {exc}") from exc
 
-    comparison = []
+    comparison: list[dict[str, Any]] = []
     fitted: dict[str, Pipeline] = {}
+    test_predictions: dict[str, np.ndarray] = {}
     failures = []
     if task == "classification":
         fold_count = min(5, min(Counter(y_train.tolist()).values()))
@@ -277,21 +312,36 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
                 pipeline, x_train, y_train, cv=splitter, scoring=scoring,
                 error_score="raise", return_train_score=False,
             )
-            values = cv_result["test_score"]
+            values = np.asarray(cv_result["test_score"], dtype=float)
+            if not np.isfinite(values).all():
+                raise ValueError("Cross-validation produced non-finite scores.")
             if task == "classification":
-                metrics = {"balanced_accuracy": float(np.mean(values)), "balanced_accuracy_std": float(np.std(values))}
+                selection_metrics = {"balanced_accuracy": float(np.mean(values)), "balanced_accuracy_std": float(np.std(values))}
             else:
                 rmse_values = -values
-                metrics = {"rmse": float(np.mean(rmse_values)), "rmse_std": float(np.std(rmse_values))}
-            # Refit the selected candidate later, after CV has selected it.
-            comparison.append({"name": name, "status": "success", "metrics": metrics, "error": None})
+                selection_metrics = {"rmse": float(np.mean(rmse_values)), "rmse_std": float(np.std(rmse_values))}
+            comparison.append({"name": name, "status": "success", "metrics": selection_metrics, "error": None, "evaluation_metrics": None, "evaluation_error": None})
             fitted[name] = pipeline
         except (ValueError, ArithmeticError, np.linalg.LinAlgError):
             safe_error = "Candidate training failed; check feature values and preprocessing compatibility."
             failures.append(f"{name}: {safe_error}")
-            comparison.append({"name": name, "status": "failed", "metrics": {}, "error": safe_error})
+            comparison.append({"name": name, "status": "failed", "metrics": {}, "error": safe_error, "evaluation_metrics": None, "evaluation_error": None})
     if not comparison:
         raise ModelInputError("No baseline model could train on these columns. Check for unsupported or unusable values. " + " ".join(failures))
+
+    # Refit eligible pipelines using only the training partition before choosing a winner.
+    # No holdout prediction or evaluation result participates in this eligibility decision.
+    for candidate in comparison:
+        if candidate["status"] != "success":
+            continue
+        try:
+            fitted[candidate["name"]].fit(x_train, y_train)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            candidate["status"] = "failed"
+            candidate["metrics"] = {}
+            candidate["error"] = "Candidate training failed; check feature values and preprocessing compatibility."
+
+    class_labels = list(pd.unique(y_train)) if task == "classification" else None
     successful = [item for item in comparison if item["status"] == "success"]
     if not successful:
         raise CandidateTrainingError([
@@ -299,15 +349,44 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
             for item in comparison if item["status"] == "failed"
         ])
     best = max(successful, key=lambda item: item["metrics"][primary_metric]) if task == "classification" else min(successful, key=lambda item: item["metrics"][primary_metric])
+    chosen_pipeline = fitted[best["name"]]
+
+    # The winner is fixed from training-only CV before the holdout is touched.
+    evaluation_failures = []
+    for candidate in successful:
+        try:
+            predictions = fitted[candidate["name"]].predict(x_test)
+            candidate["evaluation_metrics"] = _metric_report(task, y_test.to_numpy(), predictions, class_labels)
+            test_predictions[candidate["name"]] = predictions
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            safe_error = "Candidate held-out evaluation failed; the candidate was not ranked using test results."
+            candidate["evaluation_error"] = safe_error
+            evaluation_failures.append({"name": candidate["name"], "error": safe_error})
+
+    if best["evaluation_metrics"] is None:
+        raise CandidateEvaluationError(
+            selected_model_name=best["name"],
+            selection_metric=primary_metric,
+            selection_value=best["metrics"][primary_metric],
+            failures=evaluation_failures,
+        )
+    chosen_test_predictions = test_predictions[best["name"]]
     try:
-        chosen_pipeline = fitted[best["name"]]
-        chosen_pipeline.fit(x_train, y_train)
-        chosen_test_predictions = chosen_pipeline.predict(x_test)
         dummy_test_predictions = dummy.predict(x_test)
-        best_test_metrics = _metric_report(task, y_test.to_numpy(), chosen_test_predictions)
-        dummy_test_metrics = _metric_report(task, y_test.to_numpy(), dummy_test_predictions)
+        dummy_test_metrics = _metric_report(task, y_test.to_numpy(), dummy_test_predictions, class_labels)
     except (ValueError, TypeError, ArithmeticError) as exc:
-        raise ModelInputError(f"Could not evaluate the selected model on the held-out test set: {exc}") from exc
+        raise ModelInputError(f"Could not evaluate the dummy baseline on the held-out test set: {exc}") from exc
+    best_evaluation_metrics = best["evaluation_metrics"]
+    best_test_metrics = (
+        {"accuracy": best_evaluation_metrics["accuracy"], "balanced_accuracy": best_evaluation_metrics["balanced_accuracy"], "f1_macro": best_evaluation_metrics["f1_score"]}
+        if task == "classification"
+        else {"rmse": best_evaluation_metrics["rmse"], "r2": best_evaluation_metrics["r2"]}
+    )
+    legacy_dummy_metrics = (
+        {"accuracy": dummy_test_metrics["accuracy"], "balanced_accuracy": dummy_test_metrics["balanced_accuracy"], "f1_macro": dummy_test_metrics["f1_score"]}
+        if task == "classification"
+        else {"rmse": dummy_test_metrics["rmse"], "r2": dummy_test_metrics["r2"]}
+    )
     model_id = str(uuid4())
     model_entry = ModelEntry(
         pipeline=chosen_pipeline,
@@ -333,17 +412,22 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         "missing_target_rows": missing_targets,
         "primary_metric": primary_metric,
         "best_metrics": best_test_metrics,
-        "dummy_metrics": dummy_test_metrics,
+        "dummy_metrics": legacy_dummy_metrics,
+        "evaluation_metrics": best_evaluation_metrics,
+        "dummy_evaluation_metrics": dummy_test_metrics,
         "selection_metrics": best["metrics"],
         "selection_metric": primary_metric,
         "cross_validation_folds": fold_count,
         "beats_dummy": beat_dummy,
         "warning": None if beat_dummy else "The selected model did not beat the dummy baseline on the held-out test set. Treat it as a baseline, not a useful predictive model.",
         "comparison": comparison,
-        "candidate_failures": [{"name": item["name"], "error": item["error"]} for item in comparison if item["status"] == "failed"],
+        "candidate_failures": [
+            *[{"name": item["name"], "error": item["error"]} for item in comparison if item["status"] == "failed"],
+            *evaluation_failures,
+        ],
         "test_prediction_preview": samples,
         "prediction_preview_count": len(samples),
-        "note": "Candidates are selected using cross-validation on training data only. The held-out test set was used once to report the selected model and dummy baseline. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
+        "note": "Candidates are selected using cross-validation on training data only. Every successfully trained candidate and the dummy baseline are reported on the same held-out evaluation split; those results do not change candidate selection. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
     }
 
 

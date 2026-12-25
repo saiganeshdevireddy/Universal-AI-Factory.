@@ -4,7 +4,7 @@ from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import FileResponse, Response
 
 from app.core.errors import AppError
-from app.models.model_generator import TrainModelRequest
+from app.models.model_generator import TrainModelRequest, TrainModelResponse
 from app.services import tabular_models
 
 router = APIRouter()
@@ -27,6 +27,18 @@ async def _read_csv(file: UploadFile) -> tuple[bytes, str]:
 
 
 def _input_error(exc: tabular_models.ModelInputError) -> AppError:
+    if isinstance(exc, tabular_models.CandidateEvaluationError):
+        return AppError(
+            422,
+            "SELECTED_CANDIDATE_EVALUATION_FAILED",
+            str(exc),
+            details={
+                "selected_model_name": exc.selected_model_name,
+                "selection_metric": exc.selection_metric,
+                "selection_value": exc.selection_value,
+                "candidate_failures": exc.candidate_failures,
+            },
+        )
     if isinstance(exc, tabular_models.CandidateTrainingError):
         return AppError(
             422,
@@ -58,7 +70,7 @@ def download_sample_csv() -> FileResponse:
     return FileResponse(SAMPLE_CSV_PATH, media_type="text/csv", filename="tabular_sample.csv")
 
 
-@router.post("/train")
+@router.post("/train", response_model=TrainModelResponse)
 def train_model(payload: TrainModelRequest) -> dict:
     try:
         return tabular_models.train_model(payload.dataset_id, payload.target_column, payload.task)
