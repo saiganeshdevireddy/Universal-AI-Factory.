@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:5173", "http://127.0.0.1:5173"]
     supabase_url: str | None = None
-    supabase_key: str | None = None
+    supabase_anon_key: str | None = None
     supabase_storage_bucket: str = "project-assets"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -25,7 +25,7 @@ class Settings(BaseSettings):
 
     @property
     def supabase_configured(self) -> bool:
-        return bool(self.supabase_url and self.supabase_key)
+        return bool(self.supabase_url and self.supabase_anon_key)
 
 
 @lru_cache
