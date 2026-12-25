@@ -11,7 +11,14 @@ export async function getApiStatus(): Promise<ApiStatus> {
 export const modelGeneratorBaseUrl = `${baseUrl}/api/v1/model-generator`
 const modelApiBase = modelGeneratorBaseUrl
 export type DatasetPreview = { dataset_id: string; filename: string; row_count: number; columns: { name: string; dtype: string; missing_values: number; distinct_values: number }[]; preview_rows: Record<string, unknown>[] }
-export type TrainingResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; target_column: string; dataset_rows: number; train_rows: number; test_rows: number; primary_metric: string; selection_metric: string; selection_metrics: Record<string, number>; cross_validation_folds: number; beats_dummy: boolean; warning: string | null; best_metrics: Record<string, number>; dummy_metrics: Record<string, number>; comparison: { name: string; status: 'success' | 'failed'; metrics: Record<string, number>; error: string | null }[]; candidate_failures: { name: string; error: string }[]; test_prediction_preview: { actual: unknown; predicted: unknown }[]; note: string }
+export type ClassificationMetrics = { accuracy: number; balanced_accuracy: number; precision: number; recall: number; f1_score: number; class_labels: unknown[]; confusion_matrix: number[][] }
+export type RegressionMetrics = { mae: number; mse: number; rmse: number; r2: number }
+export type EvaluationMetrics = ClassificationMetrics | RegressionMetrics
+export type LegacyClassificationMetrics = Pick<ClassificationMetrics, 'accuracy' | 'balanced_accuracy'> & { f1_macro: number }
+export type LegacyRegressionMetrics = Pick<RegressionMetrics, 'rmse' | 'r2'>
+export type LegacyMetrics = LegacyClassificationMetrics | LegacyRegressionMetrics
+export type CandidateEvaluation = { name: string; status: 'success' | 'failed'; metrics: Record<string, number>; error: string | null; evaluation_metrics: EvaluationMetrics | null; evaluation_error: string | null }
+export type TrainingResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; target_column: string; dataset_rows: number; train_rows: number; test_rows: number; missing_target_rows: number; primary_metric: string; selection_metric: string; selection_metrics: Record<string, number>; cross_validation_folds: number; beats_dummy: boolean; warning: string | null; best_metrics: LegacyMetrics; dummy_metrics: LegacyMetrics; evaluation_metrics: EvaluationMetrics; dummy_evaluation_metrics: EvaluationMetrics; comparison: CandidateEvaluation[]; candidate_failures: { name: string; error: string }[]; test_prediction_preview: { actual: unknown; predicted: unknown }[]; prediction_preview_count: number; note: string }
 export type PredictionResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; prediction_count: number; predictions: unknown[]; preview_limited: boolean }
 
 async function readApiError(response: Response): Promise<Error> {
