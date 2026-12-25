@@ -223,6 +223,16 @@ def _lookup_dataset(dataset_id: str) -> DatasetEntry:
         return entry
 
 
+def get_dataset_snapshot(dataset_id: str) -> tuple[pd.DataFrame, str]:
+    """Return an isolated copy of a cached dataset and its filename."""
+    with _registry_lock:
+        entry = _datasets.get(dataset_id)
+        if entry is None:
+            raise ModelInputError("Dataset was not found. Upload it again; in-memory datasets expire when the backend restarts or the cache is full.")
+        _datasets.move_to_end(dataset_id)
+        return entry.frame.copy(deep=True), entry.filename
+
+
 def _store_model(model_id: str, entry: ModelEntry) -> None:
     with _registry_lock:
         _models[model_id] = entry
