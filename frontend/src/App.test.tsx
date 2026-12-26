@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { Session } from '@supabase/supabase-js'
 import App from './App'
 
-const authMocks = vi.hoisted(() => ({ getSession: vi.fn(), signInWithPassword: vi.fn(), signUp: vi.fn(), signOut: vi.fn(), onAuthStateChange: vi.fn() }))
+const authMocks = vi.hoisted(() => ({ getSession: vi.fn(), refreshSession: vi.fn(), signInWithPassword: vi.fn(), signUp: vi.fn(), signOut: vi.fn(), onAuthStateChange: vi.fn() }))
 vi.mock('./lib/supabase', () => ({ supabase: { auth: authMocks }, supabaseConfigured: true }))
 const session = { access_token: 'test-access-token', token_type: 'bearer', expires_in: 3600, expires_at: 9999999999, refresh_token: 'refresh', user: { id: 'user-1', app_metadata: {}, user_metadata: { display_name: 'Avery Example' }, aud: 'authenticated', created_at: '2025-01-01', email: 'avery@example.test' } } as Session
 beforeEach(() => { authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null })); authMocks.signInWithPassword.mockResolvedValue({ data: { session }, error: null }); authMocks.signUp.mockResolvedValue({ data: { session: null }, error: null }); authMocks.signOut.mockResolvedValue({ error: null }); authMocks.onAuthStateChange.mockReturnValue({ data: { subscription: { unsubscribe: vi.fn() } } }) })
@@ -37,6 +37,90 @@ const regressionResult = {
 }
 
 describe('dashboard navigation and interactions', () => {
+  it('aborts pending account work and clears the dashboard when the user changes', async () => {
+    let finishUpload!: (value: ReturnType<typeof json>) => void
+    let uploadSignal: AbortSignal | null | undefined
+    const pending = new Promise<ReturnType<typeof json>>(resolve => { finishUpload = resolve })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/datasets/preview')) { uploadSignal = init?.signal; return pending }
+      return url.endsWith('/api/v1/status') ? json(apiStatus) : json([])
+    }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b\n1,2'], 'private.csv')] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    await waitFor(() => expect(uploadSignal).toBeDefined())
+    const other = { ...session, access_token: 'other-token', user: { ...session.user, id: 'user-2', user_metadata: { display_name: 'Blair Example' } } } as Session
+    const change = authMocks.onAuthStateChange.mock.calls[0][0] as (event: string, value: Session | null) => void
+    act(() => change('SIGNED_IN', other))
+    expect(uploadSignal?.aborted).toBe(true)
+    expect(await screen.findByRole('heading', { name: /welcome, blair/i })).toBeInTheDocument()
+    await act(async () => { finishUpload(json({ ...samplePreview, filename: 'private.csv' })); await pending })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    expect(screen.queryByText(/private\.csv/i)).not.toBeInTheDocument()
+  })
+
+  it('never retries an old account request with a different account token', async () => {
+    let finishRefresh!: (value: unknown) => void
+    authMocks.refreshSession.mockReturnValue(new Promise(resolve => { finishRefresh = resolve }))
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/datasets/preview')) { calls.push(new Headers(init?.headers).get('Authorization') ?? ''); return json({}, 401) }
+      return url.endsWith('/api/v1/status') ? json(apiStatus) : json([])
+    }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b\n1,2'], 'private.csv')] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    await waitFor(() => expect(authMocks.refreshSession).toHaveBeenCalled())
+    const other = { ...session, access_token: 'other-token', user: { ...session.user, id: 'user-2', user_metadata: { display_name: 'Blair Example' } } } as Session
+    const change = authMocks.onAuthStateChange.mock.calls[0][0] as (event: string, value: Session | null) => void
+    act(() => change('SIGNED_IN', other))
+    await act(async () => { finishRefresh({ data: { session: other }, error: null }); await Promise.resolve() })
+    expect(calls).toEqual(['Bearer test-access-token'])
+    expect(authMocks.signOut).not.toHaveBeenCalled()
+    expect(await screen.findByRole('heading', { name: /welcome, blair/i })).toBeInTheDocument()
+  })
+
+  it('retries with the refreshed token for the same account', async () => {
+    authMocks.refreshSession.mockResolvedValue({ data: { session: { ...session, access_token: 'refreshed-token' } }, error: null })
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/datasets/preview')) {
+        const token = new Headers(init?.headers).get('Authorization') ?? ''; calls.push(token)
+        return token === 'Bearer refreshed-token' ? json(samplePreview) : json({}, 401)
+      }
+      if (url.endsWith('/intelligence')) return json(intelligenceResult)
+      return url.endsWith('/api/v1/status') ? json(apiStatus) : json([])
+    }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b\n1,2'], 'sample.csv')] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    await screen.findByRole('heading', { name: /dataset preview/i })
+    expect(calls).toEqual(['Bearer test-access-token', 'Bearer refreshed-token'])
+  })
+
+  it('keeps the session when the authentication provider is temporarily unavailable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/datasets/preview')) return json({ error: { code: 'AUTH_PROVIDER_UNAVAILABLE', message: 'Authentication is temporarily unavailable.' } }, 503)
+      return url.endsWith('/api/v1/status') ? json(apiStatus) : json([])
+    }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b\n1,2'], 'sample.csv')] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/temporarily unavailable/i)
+    expect(authMocks.signOut).not.toHaveBeenCalled()
+  })
   it('renders overview and navigates to the existing model generator page', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/api/v1/status') ? json(apiStatus) : json([])))
     render(<App />)
@@ -48,7 +132,7 @@ describe('dashboard navigation and interactions', () => {
 
   it('uploads a CSV, previews it and shows trained metrics and held-out predictions', async () => {
     authMocks.getSession.mockImplementation(async () => ({ data: { session }, error: null }))
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/v1/status')) return json(apiStatus)
       if (url.endsWith('/api/v1/projects')) return json([])
@@ -83,9 +167,28 @@ describe('dashboard navigation and interactions', () => {
     expect(screen.getByText('Selected').closest('tr')).toHaveClass('best-row')
     expect(screen.getByRole('columnheader', { name: /precision/i })).toBeInTheDocument()
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/model-generator/train'))).toBe(true)
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/model-generator/')).every(([, init]) => new Headers(init?.headers).get('Authorization') === 'Bearer test-access-token')).toBe(true)
     fireEvent.change(screen.getByLabelText(/prediction csv/i), { target: { files: [new File(['age,renewed\n28,yes'], 'new.csv', { type: 'text/csv' })] } })
     fireEvent.click(screen.getByRole('button', { name: /run predictions/i }))
     expect(await screen.findByText(/2 predictions from logistic regression/i)).toBeInTheDocument()
+  })
+
+  it('signs out and shows a safe error when a model request has an expired session', async () => {
+    authMocks.refreshSession.mockResolvedValue({ data: { session: null }, error: { code: 'refresh_token_not_found', message: 'private refresh failure' } })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/status')) return json(apiStatus)
+      if (url.endsWith('/api/v1/projects')) return json([])
+      return json({ error: { code: 'INVALID_TOKEN', message: 'Expired token' } }, 401)
+    }))
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b\n1,2'], 'sample.csv', { type: 'text/csv' })] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/session expired/i)
+    expect(screen.queryByText(/private refresh failure/i)).not.toBeInTheDocument()
+    expect(authMocks.signOut).toHaveBeenCalled()
   })
 
   it('shows CSV validation errors returned by the API', async () => {
@@ -233,7 +336,7 @@ describe('persistent project workspace', () => {
     fireEvent.change(screen.getByLabelText(/description/i), { target: { value: 'First project' } })
     fireEvent.click(screen.getByRole('button', { name: /create project/i }))
     expect(await screen.findByRole('heading', { name: 'My model project' })).toBeInTheDocument()
-    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes('/api/v1/projects') && (init as RequestInit)?.headers && JSON.stringify((init as RequestInit).headers).includes('test-access-token'))).toBe(true)
+    expect(fetchMock.mock.calls.some(([url, init]) => String(url).includes('/api/v1/projects') && new Headers((init as RequestInit)?.headers).get('Authorization') === 'Bearer test-access-token')).toBe(true)
 
     fireEvent.click(screen.getByRole('button', { name: /my model project/i }))
     fireEvent.click(await screen.findByRole('button', { name: /edit project/i }))

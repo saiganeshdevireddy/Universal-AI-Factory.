@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     supabase_url: str | None = None
     supabase_anon_key: str | None = None
     supabase_storage_bucket: str = "project-assets"
+    max_classification_classes: int = Field(default=32, ge=2, le=64)
+    max_category_values: int = Field(default=64, ge=2, le=128)
+    max_encoded_features: int = Field(default=512, ge=2, le=1024)
+    max_training_rows: int = Field(default=20_000, ge=10, le=50_000)
+    max_training_cells: int = Field(default=500_000, ge=20, le=2_000_000)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

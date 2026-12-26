@@ -23,13 +23,13 @@ const report = (datasetId: string, filename: string): DatasetIntelligence => ({
 describe('DatasetIntelligencePanel', () => {
   it('shows a loading state while analysis is pending', () => {
     vi.mocked(getDatasetIntelligence).mockReturnValue(new Promise(() => {}))
-    render(<DatasetIntelligencePanel datasetId="dataset-a" />)
+    render(<DatasetIntelligencePanel datasetId="dataset-a" accessToken="test-token" />)
     expect(screen.getByRole('status')).toHaveTextContent(/analyzing dataset/i)
   })
 
   it('renders the successful profile and actionable warnings', async () => {
     vi.mocked(getDatasetIntelligence).mockResolvedValue(report('dataset-a', 'sample.csv'))
-    render(<DatasetIntelligencePanel datasetId="dataset-a" />)
+    render(<DatasetIntelligencePanel datasetId="dataset-a" accessToken="test-token" />)
     expect(await screen.findByRole('heading', { name: /quality and column profile/i })).toBeInTheDocument()
     expect(screen.getByText(/1 duplicate row\(s\) were found/i)).toBeInTheDocument()
     expect(screen.getByText(/median 5 · max 100 · 1 IQR outliers/i)).toBeInTheDocument()
@@ -38,7 +38,7 @@ describe('DatasetIntelligencePanel', () => {
 
   it('renders API errors with a retry action', async () => {
     vi.mocked(getDatasetIntelligence).mockRejectedValue(new Error('Dataset expired. Upload it again.'))
-    render(<DatasetIntelligencePanel datasetId="expired" />)
+    render(<DatasetIntelligencePanel datasetId="expired" accessToken="test-token" />)
     expect(await screen.findByRole('alert')).toHaveTextContent(/dataset expired/i)
     expect(screen.getByRole('button', { name: /retry analysis/i })).toBeInTheDocument()
   })
@@ -51,7 +51,7 @@ describe('DatasetIntelligencePanel', () => {
       { value: longPrefix, category_id: 9, value_truncated: true, count: 1, percent: 10 },
     ] }
     vi.mocked(getDatasetIntelligence).mockResolvedValue(longReport)
-    render(<DatasetIntelligencePanel datasetId="dataset-a" />)
+    render(<DatasetIntelligencePanel datasetId="dataset-a" accessToken="test-token" />)
     expect(await screen.findByText(new RegExp(`${longPrefix}… \\[category 8\\] \\(1\\)`))).toBeInTheDocument()
     expect(screen.getByText(new RegExp(`${longPrefix}… \\[category 9\\] \\(1\\)`))).toBeInTheDocument()
   })
@@ -63,13 +63,13 @@ describe('DatasetIntelligencePanel', () => {
       .mockReturnValueOnce(first)
       .mockResolvedValueOnce(report('dataset-b', 'second.csv'))
 
-    const view = render(<DatasetIntelligencePanel datasetId="dataset-a" />)
-    view.rerender(<DatasetIntelligencePanel datasetId="dataset-b" />)
+    const view = render(<DatasetIntelligencePanel datasetId="dataset-a" accessToken="test-token" />)
+    view.rerender(<DatasetIntelligencePanel datasetId="dataset-b" accessToken="test-token" />)
     expect(await screen.findByText(/second\.csv/i)).toBeInTheDocument()
     resolveFirst(report('dataset-a', 'first.csv'))
     await Promise.resolve()
     expect(screen.queryByText(/first\.csv/i)).not.toBeInTheDocument()
     expect(screen.getByText(/second\.csv/i)).toBeInTheDocument()
-    expect(vi.mocked(getDatasetIntelligence).mock.calls[0][1]?.aborted).toBe(true)
+    expect(vi.mocked(getDatasetIntelligence).mock.calls[0][2]?.aborted).toBe(true)
   })
 })

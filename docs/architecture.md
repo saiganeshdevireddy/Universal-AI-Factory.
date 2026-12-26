@@ -5,20 +5,32 @@
 - `frontend/` is an independently runnable Vite single-page app and contains no server credentials.
 - `backend/` is an independently runnable FastAPI service. Routes are versioned under `/api/v1`; `/health` is process health.
 - Supabase provides Auth, PostgreSQL and private project asset storage. Project API routes verify bearer tokens and use a request-scoped anon-key client carrying that user's token; no service role key is used.
-- The tabular model generator and dataset intelligence workflow are local-only and do not use Supabase or external AI APIs.
+- The tabular model generator and dataset intelligence workflow run locally. Supabase verifies the caller's identity, while dataset and model contents stay in the backend process.
 
 ## Current contracts
 
 - `GET /health` and `GET /api/v1/status` expose health and integration readiness.
 - `/api/v1/projects` supports authenticated list/create and `/{project_id}` read/update/delete. Ownership comes from the verified token and queries include owner filters.
-- `POST /api/v1/model-generator/datasets/preview` parses a bounded CSV and caches at most three datasets in process memory.
+- `POST /api/v1/model-generator/datasets/preview` parses a bounded CSV and caches it under the verified user ID. Up to two datasets and two models per user are retained, with global limits of 12 each and dataset memory limits of 32 MiB per user and 128 MiB globally. Only an owner's own entries can be evicted. Global overflow is rejected.
 - `POST /api/v1/model-generator/datasets/{id}/intelligence` profiles an independent locked snapshot and returns dimensions, quality, bounded summaries, and coded warnings without returning row data.
-- `POST /api/v1/model-generator/train` selects candidates using training-only cross-validation, then evaluates the winner and dummy baseline on one shared held-out split. The model cache holds at most three pipelines.
+- `POST /api/v1/model-generator/train` selects candidates using training-only cross-validation, then evaluates the winner and dummy baseline on one shared held-out split. Class count, categorical cardinality, encoded features, training rows and cells are bounded before fitting.
 - Model download and prediction operate on process-owned model IDs. Uploaded model files are never deserialized.
 
 ## Security and data
 
 CSV request bodies are capped at 10 MB before full consumption; datasets are limited to 50,000 rows and 100 columns. Host values are restricted to local hosts, POST Origins must be configured CORS origins when present, and ambiguous security-sensitive headers are rejected. Dataset and model caches are bounded and process-local, and are lost on restart/eviction.
+
+Model requests are authenticated before body buffering. Admission permits four in-flight requests globally and two per account. Two concurrent work slots globally and one per account cover parsing, profiling, training, prediction and serialization. Entries expire after one hour of inactivity, with expired entries removed on the next cache access. Training also limits starts to five per account and 60 globally per rolling hour. Failed starts consume the hourly allowance, while active slots are released when work finishes.
+
+Run one backend worker. Registries, admission slots and quotas are process-local. Multiple workers would have separate caches and multiply the limits. Shared storage and coordination are required before scaling out. CPU work has structural bounds but no hard execution timeout or process isolation.
+
+## Known limitations
+
+- There is no hard process memory cap. Dataset byte accounting estimates cached DataFrame memory only and excludes models and temporary allocations.
+- Running synchronous jobs cannot be stopped on demand. Client disconnect and cancellation behavior has not been tested.
+- A full global cache rejects new entries when it cannot make room by evicting the requesting owner's entries. Entries expire after one hour of inactivity and are removed on the next cache access.
+- The authentication verification pool has a global limit of eight concurrent calls and no per-client limit.
+- Live Supabase authentication and cross-account isolation remain unverified against a configured project.
 
 Migration `0001_initial_schema.sql` defines profiles/projects, RLS, and the private project-assets bucket. Migration `0002_auth_project_policies.sql` backfills profiles, adds `updated_at` triggers, restricts profile updates to `display_name` and `avatar_url`, and adds owner-only project asset update/delete policies. Migrations are not automatically applied. Future dataset/model persistence belongs in migration `0003` or later; do not edit 0001 or 0002.
 

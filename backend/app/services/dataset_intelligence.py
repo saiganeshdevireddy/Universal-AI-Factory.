@@ -222,6 +222,6 @@ def profile_dataframe(dataset_id: str, filename: str, frame: pd.DataFrame) -> di
     return DatasetIntelligenceResponse.model_validate(response).model_dump(mode="json")
 
 
-def analyze_dataset(dataset_id: str) -> dict[str, Any]:
-    frame, filename = tabular_models.get_dataset_snapshot(dataset_id)
+def analyze_dataset(dataset_id: str, owner_id: str) -> dict[str, Any]:
+    frame, filename = tabular_models.get_dataset_snapshot(dataset_id, owner_id)
     return profile_dataframe(dataset_id, filename, frame)

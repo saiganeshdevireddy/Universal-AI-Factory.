@@ -7,7 +7,7 @@ type PanelState =
   | { datasetId: string; status: 'error'; message: string }
   | { datasetId: string; status: 'success'; report: DatasetIntelligence }
 
-export function DatasetIntelligencePanel({ datasetId }: { datasetId: string }) {
+export function DatasetIntelligencePanel({ datasetId, accessToken }: { datasetId: string; accessToken: string }) {
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState<PanelState>({ datasetId, status: 'loading' })
 
@@ -15,7 +15,7 @@ export function DatasetIntelligencePanel({ datasetId }: { datasetId: string }) {
     const controller = new AbortController()
     let active = true
     setState({ datasetId, status: 'loading' })
-    getDatasetIntelligence(datasetId, controller.signal)
+    getDatasetIntelligence(datasetId, accessToken, controller.signal)
       .then(report => { if (active) setState({ datasetId, status: 'success', report }) })
       .catch(cause => {
         if (active && !controller.signal.aborted) {
@@ -23,7 +23,7 @@ export function DatasetIntelligencePanel({ datasetId }: { datasetId: string }) {
         }
       })
     return () => { active = false; controller.abort() }
-  }, [datasetId, attempt])
+  }, [datasetId, accessToken, attempt])
 
   const current = state.datasetId === datasetId ? state : { datasetId, status: 'loading' as const }
   if (current.status === 'loading') {

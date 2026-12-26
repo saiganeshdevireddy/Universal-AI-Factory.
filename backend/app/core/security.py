@@ -3,6 +3,11 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
+
+from app.core.errors import AppError
+from app.core.model_resources import model_requests
 
 MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024 + 64 * 1024
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -17,9 +22,10 @@ async def _reject(send: Send, status: int, code: str, message: str) -> None:
 class RequestSecurityMiddleware:
     """Bounds HTTP bodies and restricts browser-facing request metadata."""
 
-    def __init__(self, app: ASGIApp, cors_origins: list[str]):
+    def __init__(self, app: ASGIApp, cors_origins: list[str], model_prefix: str | None = None):
         self.app = app
         self.cors_origins = frozenset(cors_origins)
+        self.model_prefix = model_prefix
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -99,6 +105,33 @@ class RequestSecurityMiddleware:
                 await _reject(send, 413, "REQUEST_TOO_LARGE", "Request body exceeds the configured size limit.")
                 return
 
+        path = scope.get("path", "")
+        protected = self.model_prefix and (path == self.model_prefix or path.startswith(self.model_prefix + "/"))
+        if protected and scope.get("method", "").upper() != "OPTIONS":
+            from app.api.dependencies import verify_access_token
+
+            try:
+                auth = [value for key, value in raw_headers if key.lower() == b"authorization"]
+                parts = auth[0].decode("ascii").split() if len(auth) == 1 else []
+                if len(parts) != 2 or parts[0].lower() != "bearer":
+                    raise AppError(401, "AUTH_REQUIRED", "A valid Supabase bearer token is required.")
+                context = await run_in_threadpool(verify_access_token, parts[1])
+                user_id = str(context.user_id)
+                model_requests.acquire(user_id)
+            except (UnicodeDecodeError, AppError) as exc:
+                error = exc if isinstance(exc, AppError) else AppError(401, "AUTH_REQUIRED", "A valid Supabase bearer token is required.")
+                headers = {"Access-Control-Allow-Origin": supplied_origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"} if supplied_origin in self.cors_origins else None
+                await JSONResponse({"error": {"code": error.code, "message": error.message}}, status_code=error.status_code, headers=headers)(scope, receive, send)
+                return
+            scope.setdefault("state", {})["authenticated_context"] = context
+            try:
+                await self._dispatch_bounded(scope, receive, send)
+            finally:
+                model_requests.release(user_id)
+            return
+        await self._dispatch_bounded(scope, receive, send)
+
+    async def _dispatch_bounded(self, scope: Scope, receive: Receive, send: Send) -> None:
         body = bytearray()
         while True:
             message = await receive()

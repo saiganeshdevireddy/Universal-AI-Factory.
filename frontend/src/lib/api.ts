@@ -1,3 +1,6 @@
+import { supabase } from './supabase'
+import { accountForToken, isCurrentAccount, requestSignal } from './accountScope'
+
 const baseUrl = import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000'
 
 export type ApiStatus = { service: string; api_version: string; integrations: { supabase: string; ai_generation: string } }
@@ -46,36 +49,80 @@ async function readApiError(response: Response): Promise<Error> {
   return new Error(message)
 }
 
-export async function previewDataset(file: File): Promise<DatasetPreview> {
+const EXPIRED_SESSION_MESSAGE = 'Your session expired. Please sign in again.'
+
+async function authenticatedFetch(url: string, accessToken: string, init: RequestInit = {}): Promise<Response> {
+  if (!accessToken) throw new Error(EXPIRED_SESSION_MESSAGE)
+  const account = accountForToken(accessToken)
+  const send = async (token: string) => {
+    if (!isCurrentAccount(account)) throw new Error('Your session changed. Please try again.')
+    const headers = new Headers(init.headers)
+    headers.set('Authorization', `Bearer ${token}`)
+    const linked = requestSignal(account, init.signal)
+    try { return await fetch(url, { ...init, headers, signal: linked.signal }) }
+    catch (error) { linked.dispose(); throw error }
+  }
+  const response = await send(accessToken)
+  if (response.status !== 401) return response
+
+  if (!isCurrentAccount(account)) throw new Error('Your session changed. Please try again.')
+  let nextToken: string | undefined
+  let invalidSession = false
+  try {
+    const refreshed = await supabase?.auth.refreshSession()
+    if (!refreshed?.error && refreshed?.data.session?.user.id === account.userId) nextToken = refreshed.data.session.access_token
+    const error = refreshed?.error as { name?: string; code?: string } | null | undefined
+    invalidSession = error?.name === 'AuthSessionMissingError' || ['refresh_token_not_found', 'refresh_token_already_used', 'session_not_found', 'invalid_grant'].includes(error?.code ?? '')
+  } catch { /* A transport failure leaves the current session intact. */ }
+  if (!isCurrentAccount(account)) throw new Error('Your session changed. Please try again.')
+  if (nextToken) {
+    const retried = await send(nextToken)
+    if (retried.status !== 401) return retried
+    invalidSession = true
+  }
+  if (invalidSession && isCurrentAccount(account)) {
+    try { await supabase?.auth.signOut({ scope: 'local' }) } catch { /* Preserve the safe error. */ }
+    throw new Error(EXPIRED_SESSION_MESSAGE)
+  }
+  throw new Error('Authentication is temporarily unavailable. Please try again.')
+}
+
+export async function previewDataset(file: File, accessToken: string): Promise<DatasetPreview> {
   const form = new FormData(); form.append('file', file)
-  const response = await fetch(`${modelApiBase}/datasets/preview`, { method: 'POST', body: form })
+  const response = await authenticatedFetch(`${modelApiBase}/datasets/preview`, accessToken, { method: 'POST', body: form })
   if (!response.ok) throw await readApiError(response)
   return response.json() as Promise<DatasetPreview>
 }
 
-export async function getDatasetIntelligence(datasetId: string, signal?: AbortSignal): Promise<DatasetIntelligence> {
-  const response = await fetch(`${modelApiBase}/datasets/${encodeURIComponent(datasetId)}/intelligence`, { method: 'POST', signal })
+export async function getDatasetIntelligence(datasetId: string, accessToken: string, signal?: AbortSignal): Promise<DatasetIntelligence> {
+  const response = await authenticatedFetch(`${modelApiBase}/datasets/${encodeURIComponent(datasetId)}/intelligence`, accessToken, { method: 'POST', signal })
   if (!response.ok) throw await readApiError(response)
   return response.json() as Promise<DatasetIntelligence>
 }
 
-export async function trainTabularModel(datasetId: string, targetColumn: string, task: 'classification' | 'regression'): Promise<TrainingResult> {
-  const response = await fetch(`${modelApiBase}/train`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataset_id: datasetId, target_column: targetColumn, task }) })
+export async function trainTabularModel(datasetId: string, targetColumn: string, task: 'classification' | 'regression', accessToken: string): Promise<TrainingResult> {
+  const response = await authenticatedFetch(`${modelApiBase}/train`, accessToken, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataset_id: datasetId, target_column: targetColumn, task }) })
   if (!response.ok) throw await readApiError(response)
   return response.json() as Promise<TrainingResult>
 }
 
-export async function downloadGeneratedModel(modelId: string): Promise<Blob> {
-  const response = await fetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/download`)
+export async function downloadGeneratedModel(modelId: string, accessToken: string): Promise<Blob> {
+  const response = await authenticatedFetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/download`, accessToken)
   if (!response.ok) throw await readApiError(response)
   return response.blob()
 }
 
-export async function predictWithGeneratedModel(modelId: string, file: File): Promise<PredictionResult> {
+export async function predictWithGeneratedModel(modelId: string, file: File, accessToken: string): Promise<PredictionResult> {
   const form = new FormData(); form.append('file', file)
-  const response = await fetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/predict`, { method: 'POST', body: form })
+  const response = await authenticatedFetch(`${modelApiBase}/models/${encodeURIComponent(modelId)}/predict`, accessToken, { method: 'POST', body: form })
   if (!response.ok) throw await readApiError(response)
   return response.json() as Promise<PredictionResult>
+}
+
+export async function downloadSampleCsv(accessToken: string): Promise<Blob> {
+  const response = await authenticatedFetch(`${modelApiBase}/sample`, accessToken)
+  if (!response.ok) throw await readApiError(response)
+  return response.blob()
 }
 
 export type Project = {
@@ -90,9 +137,9 @@ export type Project = {
 export type ProjectInput = Pick<Project, 'name' | 'description' | 'project_type'>
 
 async function projectRequest<T>(path: string, accessToken: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${baseUrl}/api/v1/projects${path}`, {
+  const response = await authenticatedFetch(`${baseUrl}/api/v1/projects${path}`, accessToken, {
     ...init,
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}`, ...init.headers },
+    headers: { 'Content-Type': 'application/json', ...init.headers },
   })
   if (!response.ok) {
     let message = `Request failed (${response.status})`
