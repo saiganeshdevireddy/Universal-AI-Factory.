@@ -1,11 +1,11 @@
 import { useState, type ChangeEvent, type FormEvent } from 'react'
 import { AlertCircle, BrainCircuit, CheckCircle2, Download, FileSpreadsheet, Play, RotateCcw, Upload } from 'lucide-react'
 import { DatasetIntelligencePanel } from './DatasetIntelligencePanel'
-import { downloadGeneratedModel, modelGeneratorBaseUrl, predictWithGeneratedModel, previewDataset, trainTabularModel, type ClassificationMetrics, type DatasetPreview, type PredictionResult, type TrainingResult } from './lib/api'
+import { downloadGeneratedModel, downloadSampleCsv, predictWithGeneratedModel, previewDataset, trainTabularModel, type ClassificationMetrics, type DatasetPreview, type PredictionResult, type TrainingResult } from './lib/api'
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
-export function ModelGeneratorPage() {
+export function ModelGeneratorPage({ accessToken }: { accessToken: string }) {
   const [file, setFile] = useState<File | null>(null)
   const [dataset, setDataset] = useState<DatasetPreview | null>(null)
   const [target, setTarget] = useState('')
@@ -29,7 +29,7 @@ export function ModelGeneratorPage() {
     if (!file) return
     setBusy(true); setError(''); setMessage('')
     try {
-      const result = await previewDataset(file)
+      const result = await previewDataset(file, accessToken)
       setDataset(result); setTarget(''); setTraining(null); setPrediction(null)
       setMessage(`Preview ready: ${result.row_count.toLocaleString()} rows and ${result.columns.length} columns.`)
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'CSV could not be previewed.') }
@@ -40,7 +40,7 @@ export function ModelGeneratorPage() {
     event.preventDefault()
     if (!dataset || !target) return
     setBusy(true); setError(''); setMessage('')
-    try { setTraining(await trainTabularModel(dataset.dataset_id, target, task)); setPrediction(null) }
+    try { setTraining(await trainTabularModel(dataset.dataset_id, target, task, accessToken)); setPrediction(null) }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Training failed.') }
     finally { setBusy(false) }
   }
@@ -49,7 +49,7 @@ export function ModelGeneratorPage() {
     if (!training) return
     setBusy(true); setError('')
     try {
-      const blob = await downloadGeneratedModel(training.model_id)
+      const blob = await downloadGeneratedModel(training.model_id, accessToken)
       const objectUrl = URL.createObjectURL(blob)
       const link = document.createElement('a'); link.href = objectUrl; link.download = `uaf-model-${training.model_id}.joblib`; link.click()
       URL.revokeObjectURL(objectUrl)
@@ -62,8 +62,19 @@ export function ModelGeneratorPage() {
     event.preventDefault()
     if (!training || !predictionFile) return
     setBusy(true); setError(''); setMessage('')
-    try { setPrediction(await predictWithGeneratedModel(training.model_id, predictionFile)) }
+    try { setPrediction(await predictWithGeneratedModel(training.model_id, predictionFile, accessToken)) }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Prediction failed.') }
+    finally { setBusy(false) }
+  }
+
+  async function downloadSample() {
+    setBusy(true); setError('')
+    try {
+      const blob = await downloadSampleCsv(accessToken)
+      const objectUrl = URL.createObjectURL(blob)
+      const link = document.createElement('a'); link.href = objectUrl; link.download = 'tabular_sample.csv'; link.click()
+      URL.revokeObjectURL(objectUrl)
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Sample download failed.') }
     finally { setBusy(false) }
   }
 
@@ -75,14 +86,14 @@ export function ModelGeneratorPage() {
   const classificationMetrics = training?.task === 'classification' && isClassificationMetrics(training.evaluation_metrics) ? training.evaluation_metrics : null
   return <>
     <div className="welcome-row"><div><div className="eyebrow">LOCAL TABULAR WORKFLOW</div><h1>AI Model Generator</h1><p>Train and evaluate a small supervised model from your own CSV data.</p></div><button className="secondary-button" onClick={reset}><RotateCcw size={15}/> Start over</button></div>
-    <div className="local-model-notice"><BrainCircuit size={18}/><div><strong>Local baseline training</strong><p>Data and generated models stay in backend memory. The latest 3 datasets and 3 models are kept; models disappear when the backend restarts or the model cache fills. Download a model to keep a copy. This app never loads uploaded model files.</p></div></div>
+    <div className="local-model-notice"><BrainCircuit size={18}/><div><strong>Local baseline training</strong><p>Data and generated models stay in backend memory. Up to 2 datasets and 2 models per account are kept, subject to global capacity. Entries expire after one hour of inactivity or on restart. Download a model to keep a copy. This app never loads uploaded model files.</p></div></div>
     {error && <div className="notice error-notice" role="alert"><AlertCircle size={16}/><span>{error}</span></div>}
     {message && <div className="notice model-success" role="status"><CheckCircle2 size={16}/><span>{message}</span></div>}
     <div className="model-steps">
-      <section className="panel model-panel"><div className="model-step-heading"><span className="step-number">1</span><div><h2>Upload a CSV</h2><p>10 MB max · 50,000 rows max · 100 columns max</p></div></div><form onSubmit={upload}><label className="upload-drop"><FileSpreadsheet size={23}/><strong>{file?.name ?? 'Choose a CSV file'}</strong><small>{file ? `${(file.size / 1024).toFixed(1)} KB` : 'CSV encoded as UTF-8'}</small><input aria-label="Dataset CSV" type="file" accept=".csv,text/csv" onChange={onFileChange}/></label><div className="model-form-actions"><button className="primary-button" type="submit" disabled={!file || busy || (!!file && (file.size > MAX_UPLOAD_BYTES || !file.name.toLowerCase().endsWith('.csv')))}><Upload size={15}/>{busy && !dataset ? 'Reading CSV…' : 'Upload and preview'}</button><a className="sample-link" href={`${modelGeneratorBaseUrl}/sample`} download>Download small synthetic sample CSV</a></div></form>{dataset && <div className="dataset-preview"><div className="preview-heading"><div><h3>Dataset preview</h3><p>{dataset.row_count.toLocaleString()} rows · {dataset.columns.length} columns · {dataset.filename}</p></div><span className="preview-badge">In memory</span></div><div className="table-scroll"><table><thead><tr>{dataset.columns.map(column => <th key={column.name}>{column.name}<small>{column.dtype}</small></th>)}</tr></thead><tbody>{dataset.preview_rows.map((row, index) => <tr key={index}>{dataset.columns.map(column => <td key={column.name}>{String(row[column.name] ?? '—')}</td>)}</tr>)}</tbody></table></div></div>}</section>
+      <section className="panel model-panel"><div className="model-step-heading"><span className="step-number">1</span><div><h2>Upload a CSV</h2><p>10 MB max · 50,000 rows max · 100 columns max</p></div></div><form onSubmit={upload}><label className="upload-drop"><FileSpreadsheet size={23}/><strong>{file?.name ?? 'Choose a CSV file'}</strong><small>{file ? `${(file.size / 1024).toFixed(1)} KB` : 'CSV encoded as UTF-8'}</small><input aria-label="Dataset CSV" type="file" accept=".csv,text/csv" onChange={onFileChange}/></label><div className="model-form-actions"><button className="primary-button" type="submit" disabled={!file || busy || (!!file && (file.size > MAX_UPLOAD_BYTES || !file.name.toLowerCase().endsWith('.csv')))}><Upload size={15}/>{busy && !dataset ? 'Reading CSV…' : 'Upload and preview'}</button><button className="sample-link" type="button" onClick={() => void downloadSample()} disabled={busy}>Download small synthetic sample CSV</button></div></form>{dataset && <div className="dataset-preview"><div className="preview-heading"><div><h3>Dataset preview</h3><p>{dataset.row_count.toLocaleString()} rows · {dataset.columns.length} columns · {dataset.filename}</p></div><span className="preview-badge">In memory</span></div><div className="table-scroll"><table><thead><tr>{dataset.columns.map(column => <th key={column.name}>{column.name}<small>{column.dtype}</small></th>)}</tr></thead><tbody>{dataset.preview_rows.map((row, index) => <tr key={index}>{dataset.columns.map(column => <td key={column.name}>{String(row[column.name] ?? '—')}</td>)}</tr>)}</tbody></table></div></div>}</section>
       <section className={`panel model-panel ${!dataset ? 'panel-disabled' : ''}`}><div className="model-step-heading"><span className="step-number">2</span><div><h2>Choose a target and task</h2><p>Preprocessing is fitted on training rows only.</p></div></div><form className="model-setup-form" onSubmit={train}><label>Target column<select value={target} onChange={event => setTarget(event.target.value)} disabled={!dataset || busy}><option value="">Select a target column</option>{dataset?.columns.map(column => <option key={column.name} value={column.name}>{column.name} ({column.dtype}) · {column.missing_values} missing</option>)}</select></label><label>Task type<select value={task} onChange={event => setTask(event.target.value as 'classification' | 'regression')} disabled={!dataset || busy}><option value="classification">Classification</option><option value="regression">Regression</option></select></label><div className="model-help">Missing target values, fewer than 10 rows, a single class, or a class with fewer than 5 examples are rejected with an explanation.</div><button className="primary-button" type="submit" disabled={!dataset || !target || busy}><Play size={15}/>{busy && dataset ? 'Working…' : 'Train and compare baselines'}</button></form></section>
     </div>
-    {dataset && <DatasetIntelligencePanel key={dataset.dataset_id} datasetId={dataset.dataset_id}/>}
+    {dataset && <DatasetIntelligencePanel key={dataset.dataset_id} datasetId={dataset.dataset_id} accessToken={accessToken}/>}
     {training && <section className="panel training-result">
       <div className="panel-heading"><div><div className="eyebrow">HELD-OUT EVALUATION</div><h2>{training.model_name} <span className="model-task-badge">{training.task}</span></h2><p>{training.train_rows.toLocaleString()} train rows · {training.test_rows.toLocaleString()} test rows · target: {training.target_column}</p></div><button className="primary-button" disabled={busy} onClick={() => void downloadModel()}><Download size={15}/> Download best model</button></div>
       <p className="result-note">{training.note}</p>

@@ -14,7 +14,7 @@ docs/       Architecture and integration notes
 
 - Node.js 20 or newer and npm
 - Python 3.11 or newer
-- Supabase project only for the separate Supabase-backed project foundation; model generation does not use Supabase
+- Supabase project for authentication and project storage
 
 ## Run the backend
 
@@ -46,7 +46,9 @@ Vite serves the dashboard at `http://127.0.0.1:5173`. The API is bound to `127.0
 
 Open **AI Model Generator**, upload a UTF-8 CSV, preview its columns, select a target and choose classification or regression. The API fits preprocessing on training rows only, compares two simple candidate models to a dummy baseline on the same held-out test split, and displays the measured metrics and test predictions. Download the generated best pipeline or upload another CSV to request predictions from it.
 
-Uploads are limited to 10 MB, 50,000 rows, and 100 columns. Target values must be complete; classification requires at least two classes and at least five rows in every class; training needs at least 10 rows. The backend keeps at most three parsed datasets and three generated models in memory. Restarting the backend or exceeding either cache limit evicts older entries. Download model files you need to keep. Downloads use pickle-based joblib serialization, so only load model files you trust. The app never loads uploaded model files and does not persist uploaded data or generated models.
+Uploads are limited to 10 MB, 50,000 rows, and 100 columns. Target values must be complete; classification requires at least two classes and at least five rows in every class; training needs at least 10 rows. Training also limits rows, cells, classes and encoded features. The defaults can be lowered or adjusted within validated bounds using `MAX_TRAINING_ROWS`, `MAX_TRAINING_CELLS`, `MAX_CLASSIFICATION_CLASSES`, `MAX_CATEGORY_VALUES` and `MAX_ENCODED_FEATURES`. Inputs exceeding these limits are rejected.
+
+The backend keeps up to two datasets and two models per account, with global capacity limits. Only the owner's older entries may be evicted. Entries expire after one hour of inactivity, and restarting the backend clears all entries. Download model files you need to keep. Downloads use pickle-based joblib serialization, so only load model files you trust. The app never loads uploaded model files and does not persist uploaded data or generated models.
 
 The small synthetic test/example CSV is `backend/samples/tabular_sample.csv` and is also downloadable from the generator page. It is example data, not a real-world dataset or a promise of model quality.
 
@@ -63,9 +65,9 @@ npm test
 npm run build
 ```
 
-## Optional Supabase foundation
+## Supabase configuration
 
-This separate project/storage scaffold is not needed by the local tabular model generator. The generator does not read Supabase settings, call Supabase, or send dataset/model data outside the local API.
+Supabase authentication is required for project and model APIs. Dataset and model contents remain in the local backend process. Supabase verifies the caller's identity.
 
 Copy both environment templates:
 

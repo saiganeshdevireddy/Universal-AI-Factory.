@@ -1,17 +1,27 @@
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.main import app
+from app.api import dependencies
+from app.core.config import Settings
 from app.models.dataset_intelligence import DatasetIntelligenceResponse
 from app.services import dataset_intelligence, tabular_models
 
-client = TestClient(app)
+USER_A = "11111111-1111-4111-8111-111111111111"
+USER_B = "22222222-2222-4222-8222-222222222222"
+client = TestClient(app, headers={"Authorization": "Bearer user-a"})
 
 
 @pytest.fixture(autouse=True)
-def clear_datasets():
+def clear_datasets(monkeypatch):
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(supabase_url="https://example.supabase.co", supabase_anon_key="anon-test"))
+    def make_client(token):
+        user_id = USER_A if token == "user-a" else USER_B
+        return SimpleNamespace(auth=SimpleNamespace(get_user=lambda _token: SimpleNamespace(user=SimpleNamespace(id=user_id, email=None))))
+    monkeypatch.setattr(dependencies, "create_authenticated_client", make_client)
     tabular_models.clear_registries_for_tests()
     yield
     tabular_models.clear_registries_for_tests()
@@ -166,11 +176,11 @@ def test_truncated_category_values_keep_distinct_non_raw_identities():
 
 def test_snapshot_is_deep_copied_and_does_not_mutate_cached_dataset():
     preview = upload_csv(b"feature,target\n1,a\n2,b\n")
-    snapshot, filename = tabular_models.get_dataset_snapshot(preview["dataset_id"])
+    snapshot, filename = tabular_models.get_dataset_snapshot(preview["dataset_id"], USER_A)
     snapshot.loc[0, "feature"] = 999
     snapshot.loc[1, "target"] = "changed"
 
-    current, current_filename = tabular_models.get_dataset_snapshot(preview["dataset_id"])
+    current, current_filename = tabular_models.get_dataset_snapshot(preview["dataset_id"], USER_A)
     assert filename == current_filename == "profile.csv"
     assert current["feature"].tolist() == [1, 2]
     assert current["target"].tolist() == ["a", "b"]
@@ -179,7 +189,15 @@ def test_snapshot_is_deep_copied_and_does_not_mutate_cached_dataset():
 def test_expired_dataset_id_returns_structured_not_found_error():
     response = analyze("expired-id")
     assert response.status_code == 404
-    assert response.json()["error"]["code"] == "MODEL_RESOURCE_EXPIRED"
+    assert response.json()["error"]["code"] == "MODEL_RESOURCE_UNAVAILABLE"
+
+
+def test_dataset_owner_cannot_be_changed_by_reusing_an_id():
+    preview = upload_csv(b"feature,target\n1,a\n2,b\n3,a\n4,b\n")
+    headers = {"Authorization": "Bearer user-b"}
+    response = client.post(f"/api/v1/model-generator/datasets/{preview['dataset_id']}/intelligence", headers=headers)
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "MODEL_RESOURCE_UNAVAILABLE"
 
 
 def test_response_schema_rejects_bad_dimensions_non_finite_stats_and_wrong_summary_type():

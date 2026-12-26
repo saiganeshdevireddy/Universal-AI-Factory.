@@ -4,8 +4,9 @@ import csv
 import io
 import math
 import threading
-from collections import OrderedDict, Counter
-from dataclasses import dataclass
+import time
+from collections import OrderedDict, Counter, deque
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -22,19 +23,41 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 
+from app.core.config import get_settings
+
 Task = Literal["classification", "regression"]
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_ROWS = 50_000
 MAX_COLUMNS = 100
+MAX_CSV_LINE_CHARS = 256 * 1024
 MIN_TRAIN_ROWS = 10
 MIN_CLASS_ROWS = 5
-MAX_DATASETS_IN_MEMORY = 3
-MAX_MODELS_IN_MEMORY = 3
+MAX_DATASETS_IN_MEMORY = 12
+MAX_MODELS_IN_MEMORY = 12
+MAX_DATASETS_PER_USER = 2
+MAX_MODELS_PER_USER = 2
+MAX_DATASET_BYTES_PER_USER = 32 * 1024 * 1024
+MAX_DATASET_BYTES_TOTAL = 128 * 1024 * 1024
+CACHE_IDLE_TTL_SECONDS = 60 * 60
 MAX_PREDICTION_PREVIEW = 100
+MAX_CONCURRENT_TRAININGS = 2
+MAX_CONCURRENT_TRAININGS_PER_USER = 1
+MAX_TRAININGS_PER_USER_PER_HOUR = 5
+MAX_TRAININGS_PER_HOUR = 60
+TRAINING_QUOTA_WINDOW_SECONDS = 60 * 60
+MAX_TRACKED_TRAINING_USERS = 2048
 
 
 class ModelInputError(ValueError):
     """A user-correctable CSV or training configuration issue."""
+
+
+class TrainingLimitError(ModelInputError):
+    """Raised when a per-user or global training limit has been reached."""
+
+
+class CacheCapacityError(ModelInputError):
+    """The process-local cache cannot accept this resource."""
 
 
 class CandidateTrainingError(ModelInputError):
@@ -60,6 +83,9 @@ class CandidateEvaluationError(ModelInputError):
 class DatasetEntry:
     frame: pd.DataFrame
     filename: str
+    owner_id: str
+    memory_bytes: int = 0
+    last_access: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -69,11 +95,103 @@ class ModelEntry:
     target_column: str
     task: Task
     model_name: str
+    owner_id: str
+    last_access: float = field(default_factory=time.monotonic)
 
 
 _datasets: OrderedDict[str, DatasetEntry] = OrderedDict()
 _models: OrderedDict[str, ModelEntry] = OrderedDict()
 _registry_lock = threading.RLock()
+
+
+def _prune_expired(cache):
+    cutoff = time.monotonic() - CACHE_IDLE_TTL_SECONDS
+    for key in [key for key, entry in cache.items() if entry.last_access <= cutoff]:
+        del cache[key]
+
+
+def _store_owned(cache, key, entry, *, total_limit, user_limit, byte_limit=None, total_bytes=None):
+    """Evict only this owner's oldest entries. Reject global overflow atomically."""
+    with _registry_lock:
+        _prune_expired(cache)
+        own = [k for k, v in cache.items() if v.owner_id == entry.owner_id]
+        victims = []
+        remaining = list(own)
+        size = getattr(entry, "memory_bytes", 0)
+        if byte_limit is not None and size > byte_limit:
+            raise CacheCapacityError("Dataset exceeds the per-account memory limit.")
+        while remaining and (len(remaining) >= user_limit or (byte_limit is not None and sum(cache[k].memory_bytes for k in remaining) + size > byte_limit)):
+            victims.append(remaining.pop(0))
+        if len(cache) - len(victims) >= total_limit:
+            raise CacheCapacityError("Model service cache is full. Try again later.")
+        if total_bytes is not None and sum(v.memory_bytes for k, v in cache.items() if k not in victims) + size > total_bytes:
+            raise CacheCapacityError("Dataset memory capacity is currently full. Try again later.")
+        for victim in victims:
+            del cache[victim]
+        cache[key] = entry
+        cache.move_to_end(key)
+
+
+class TrainingLimiter:
+    """Process-local quotas and concurrency bounds for CPU-intensive training."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active_total = 0
+        self._active_by_user: dict[str, int] = {}
+        self._starts_by_user: OrderedDict[str, deque[float]] = OrderedDict()
+        self._global_starts: deque[float] = deque()
+
+    def acquire(self, owner_id: str) -> None:
+        now = time.monotonic()
+        cutoff = now - TRAINING_QUOTA_WINDOW_SECONDS
+        with self._lock:
+            while self._global_starts and self._global_starts[0] <= cutoff:
+                self._global_starts.popleft()
+            for user, starts in list(self._starts_by_user.items()):
+                while starts and starts[0] <= cutoff:
+                    starts.popleft()
+                if not starts and self._active_by_user.get(user, 0) == 0:
+                    del self._starts_by_user[user]
+            if self._active_by_user.get(owner_id, 0) >= MAX_CONCURRENT_TRAININGS_PER_USER:
+                raise TrainingLimitError("A training run is already active for this account. Try again when it finishes.")
+            if self._active_total >= MAX_CONCURRENT_TRAININGS:
+                raise TrainingLimitError("Training capacity is currently full. Try again shortly.")
+            starts = self._starts_by_user.get(owner_id)
+            if starts is None:
+                if len(self._starts_by_user) >= MAX_TRACKED_TRAINING_USERS:
+                    raise TrainingLimitError("Training capacity is currently full. Try again shortly.")
+                starts = deque()
+                self._starts_by_user[owner_id] = starts
+            if len(starts) >= MAX_TRAININGS_PER_USER_PER_HOUR:
+                raise TrainingLimitError("Training rate limit reached for this account. Try again later.")
+            if len(self._global_starts) >= MAX_TRAININGS_PER_HOUR:
+                raise TrainingLimitError("Global training rate limit reached. Try again later.")
+            starts.append(now)
+            self._starts_by_user.move_to_end(owner_id)
+            self._global_starts.append(now)
+            self._active_by_user[owner_id] = self._active_by_user.get(owner_id, 0) + 1
+            self._active_total += 1
+
+    def release(self, owner_id: str) -> None:
+        with self._lock:
+            active = self._active_by_user.get(owner_id, 0)
+            if active <= 1:
+                self._active_by_user.pop(owner_id, None)
+            else:
+                self._active_by_user[owner_id] = active - 1
+            if self._active_total:
+                self._active_total -= 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._active_total = 0
+            self._active_by_user.clear()
+            self._starts_by_user.clear()
+            self._global_starts.clear()
+
+
+_training_limiter = TrainingLimiter()
 
 
 def _decode_and_validate_csv(content: bytes, filename: str) -> pd.DataFrame:
@@ -87,8 +205,11 @@ def _decode_and_validate_csv(content: bytes, filename: str) -> pd.DataFrame:
         text = content.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ModelInputError("CSV must be encoded as UTF-8.") from exc
+    if any(len(line) > MAX_CSV_LINE_CHARS for line in io.StringIO(text)):
+        raise ModelInputError("A CSV line exceeds the 256 KiB character limit. Split or shorten the input fields.")
     try:
-        header = next(csv.reader(io.StringIO(text)))
+        reader = csv.reader(io.StringIO(text))
+        header = next(reader)
     except (csv.Error, StopIteration) as exc:
         raise ModelInputError("CSV must include a header row and data.") from exc
     if not header or all(not column.strip() for column in header):
@@ -100,6 +221,18 @@ def _decode_and_validate_csv(content: bytes, filename: str) -> pd.DataFrame:
     if len(set(header)) != len(header):
         raise ModelInputError("CSV column names must be unique.")
     try:
+        rows = 0
+        for row in reader:
+            if not row or (len(row) == 1 and not row[0].strip()):
+                continue
+            rows += 1
+            if rows > MAX_ROWS:
+                raise ModelInputError("CSV exceeds the 50,000-row limit.")
+            if len(row) > len(header):
+                raise ModelInputError("CSV rows cannot contain more fields than the header.")
+    except csv.Error as exc:
+        raise ModelInputError("CSV could not be parsed. Check the row format and field sizes.") from exc
+    try:
         frame = pd.read_csv(io.StringIO(text), low_memory=False)
     except (pd.errors.ParserError, UnicodeError, ValueError) as exc:
         raise ModelInputError("CSV could not be parsed. Check that each row has the same number of fields.") from exc
@@ -110,17 +243,14 @@ def _decode_and_validate_csv(content: bytes, filename: str) -> pd.DataFrame:
     return frame
 
 
-def preview_dataset(content: bytes, filename: str) -> dict[str, Any]:
+def preview_dataset(content: bytes, filename: str, owner_id: str) -> dict[str, Any]:
     frame = _decode_and_validate_csv(content, filename)
     if len(frame.columns) < 2:
         raise ModelInputError("A model dataset needs at least one feature column and one target column.")
     dataset_id = str(uuid4())
-    entry = DatasetEntry(frame=frame, filename=filename)
-    with _registry_lock:
-        _datasets[dataset_id] = entry
-        _datasets.move_to_end(dataset_id)
-        while len(_datasets) > MAX_DATASETS_IN_MEMORY:
-            _datasets.popitem(last=False)
+    entry = DatasetEntry(frame=frame, filename=filename, owner_id=owner_id, memory_bytes=int(frame.memory_usage(index=True, deep=True).sum()))
+    _store_owned(_datasets, dataset_id, entry, total_limit=MAX_DATASETS_IN_MEMORY, user_limit=MAX_DATASETS_PER_USER,
+                 byte_limit=MAX_DATASET_BYTES_PER_USER, total_bytes=MAX_DATASET_BYTES_TOTAL)
     columns = []
     for name in frame.columns:
         series = frame[name]
@@ -173,11 +303,11 @@ def _candidate_estimators(task: Task) -> list[tuple[str, Any]]:
     if task == "classification":
         return [
             ("Logistic regression", LogisticRegression(max_iter=800, random_state=42)),
-            ("Random forest classifier", RandomForestClassifier(n_estimators=60, max_depth=12, min_samples_leaf=2, random_state=42, n_jobs=1)),
+            ("Random forest classifier", RandomForestClassifier(n_estimators=40, max_depth=8, max_leaf_nodes=64, min_samples_leaf=2, random_state=42, n_jobs=1)),
         ]
     return [
         ("Ridge regression", Ridge()),
-        ("Random forest regressor", RandomForestRegressor(n_estimators=60, max_depth=12, min_samples_leaf=2, random_state=42, n_jobs=1)),
+        ("Random forest regressor", RandomForestRegressor(n_estimators=40, max_depth=8, max_leaf_nodes=64, min_samples_leaf=2, random_state=42, n_jobs=1)),
     ]
 
 
@@ -214,44 +344,56 @@ def _metric_report(task: Task, actual: np.ndarray, predicted: np.ndarray, class_
     return metrics
 
 
-def _lookup_dataset(dataset_id: str) -> DatasetEntry:
+def _lookup_dataset(dataset_id: str, owner_id: str) -> DatasetEntry:
     with _registry_lock:
+        _prune_expired(_datasets)
         entry = _datasets.get(dataset_id)
-        if entry is None:
+        if entry is None or entry.owner_id != owner_id:
             raise ModelInputError("Dataset was not found. Upload it again; in-memory datasets expire when the backend restarts or the cache is full.")
         _datasets.move_to_end(dataset_id)
+        entry.last_access = time.monotonic()
         return entry
 
 
-def get_dataset_snapshot(dataset_id: str) -> tuple[pd.DataFrame, str]:
+def get_dataset_snapshot(dataset_id: str, owner_id: str) -> tuple[pd.DataFrame, str]:
     """Return an isolated copy of a cached dataset and its filename."""
     with _registry_lock:
+        _prune_expired(_datasets)
         entry = _datasets.get(dataset_id)
-        if entry is None:
+        if entry is None or entry.owner_id != owner_id:
             raise ModelInputError("Dataset was not found. Upload it again; in-memory datasets expire when the backend restarts or the cache is full.")
         _datasets.move_to_end(dataset_id)
+        entry.last_access = time.monotonic()
         return entry.frame.copy(deep=True), entry.filename
 
 
 def _store_model(model_id: str, entry: ModelEntry) -> None:
-    with _registry_lock:
-        _models[model_id] = entry
-        _models.move_to_end(model_id)
-        while len(_models) > MAX_MODELS_IN_MEMORY:
-            _models.popitem(last=False)
+    _store_owned(_models, model_id, entry, total_limit=MAX_MODELS_IN_MEMORY, user_limit=MAX_MODELS_PER_USER)
 
 
-def get_model(model_id: str) -> ModelEntry:
+def get_model(model_id: str, owner_id: str) -> ModelEntry:
     with _registry_lock:
+        _prune_expired(_models)
         entry = _models.get(model_id)
-        if entry is None:
+        if entry is None or entry.owner_id != owner_id:
             raise ModelInputError("Generated model was not found. Train it again; in-memory models expire when the backend restarts or the cache is full.")
         _models.move_to_end(model_id)
+        entry.last_access = time.monotonic()
         return entry
 
 
-def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, Any]:
-    entry = _lookup_dataset(dataset_id)
+def train_model(dataset_id: str, target_column: str, task: Task, owner_id: str) -> dict[str, Any]:
+    # Reject inaccessible IDs before consuming an account's training quota.
+    _lookup_dataset(dataset_id, owner_id)
+    _training_limiter.acquire(owner_id)
+    try:
+        return _train_model(dataset_id, target_column, task, owner_id)
+    finally:
+        _training_limiter.release(owner_id)
+
+
+def _train_model(dataset_id: str, target_column: str, task: Task, owner_id: str) -> dict[str, Any]:
+    entry = _lookup_dataset(dataset_id, owner_id)
     frame = entry.frame.copy()
     if target_column not in frame.columns:
         raise ModelInputError("Choose a target column from the uploaded dataset.")
@@ -261,6 +403,20 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
     if len(frame) < MIN_TRAIN_ROWS:
         raise ModelInputError(f"Too few rows to train. Provide at least {MIN_TRAIN_ROWS} complete rows.")
     features = frame.drop(columns=[target_column]).replace([np.inf, -np.inf], np.nan)
+    limits = get_settings()
+    if len(frame) > limits.max_training_rows or frame.size > limits.max_training_cells:
+        raise ModelInputError(f"Training exceeds the limit of {limits.max_training_rows} rows or {limits.max_training_cells} cells. Use a smaller dataset.")
+    encoded_features = 0
+    for column in features.columns:
+        if pd.api.types.is_numeric_dtype(features[column]):
+            encoded_features += 1
+        else:
+            cardinality = int(features[column].nunique(dropna=True))
+            if cardinality > limits.max_category_values:
+                raise ModelInputError(f"A categorical feature exceeds the {limits.max_category_values} distinct-value limit. Remove or recode high-cardinality features.")
+            encoded_features += max(1, cardinality)
+    if encoded_features > limits.max_encoded_features:
+        raise ModelInputError(f"Encoded features exceed the limit of {limits.max_encoded_features}. Reduce feature cardinality or column count.")
     all_empty = [str(column) for column in features.columns if features[column].isna().all()]
     if all_empty:
         raise ModelInputError("Feature columns contain no usable values: " + ", ".join(all_empty[:5]))
@@ -274,18 +430,20 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
     else:
         target = frame[target_column]
         class_counts = Counter(target.tolist())
+        if len(class_counts) > limits.max_classification_classes:
+            raise ModelInputError(f"Classification exceeds the limit of {limits.max_classification_classes} classes. Combine classes before training.")
         if len(class_counts) < 2:
             raise ModelInputError("Classification target has only one class. Provide at least two target classes.")
-        rare = [str(label) for label, count in class_counts.items() if count < MIN_CLASS_ROWS]
+        rare = [label for label, count in class_counts.items() if count < MIN_CLASS_ROWS]
         if rare:
-            raise ModelInputError(f"Classification target has rare class(es) with fewer than {MIN_CLASS_ROWS} rows: " + ", ".join(rare[:5]))
+            raise ModelInputError(f"Classification target has {len(rare)} rare class(es) with fewer than {MIN_CLASS_ROWS} rows. Add more examples or combine rare classes.")
     try:
         stratify = target if task == "classification" else None
         x_train, x_test, y_train, y_test = train_test_split(
             features, target, test_size=0.2, random_state=42, stratify=stratify,
         )
     except ValueError as exc:
-        raise ModelInputError(f"Dataset is too small for the selected {task} train/test split: {exc}") from exc
+        raise ModelInputError(f"Dataset is too small for the selected {task} train/test split. Add more examples per class or increase the dataset size.") from exc
 
     if task == "classification":
         dummy = DummyClassifier(strategy="most_frequent")
@@ -294,7 +452,7 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
     try:
         dummy.fit(x_train, y_train)
     except (ValueError, TypeError) as exc:
-        raise ModelInputError(f"Could not fit the dummy baseline: {exc}") from exc
+        raise ModelInputError("Could not fit the dummy baseline. Check the target values and data types.") from exc
 
     comparison: list[dict[str, Any]] = []
     fitted: dict[str, Pipeline] = {}
@@ -385,7 +543,7 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         dummy_test_predictions = dummy.predict(x_test)
         dummy_test_metrics = _metric_report(task, y_test.to_numpy(), dummy_test_predictions, class_labels)
     except (ValueError, TypeError, ArithmeticError) as exc:
-        raise ModelInputError(f"Could not evaluate the dummy baseline on the held-out test set: {exc}") from exc
+        raise ModelInputError("Could not evaluate the dummy baseline on the held-out test set. Check the target values and data types.") from exc
     best_evaluation_metrics = best["evaluation_metrics"]
     best_test_metrics = (
         {"accuracy": best_evaluation_metrics["accuracy"], "balanced_accuracy": best_evaluation_metrics["balanced_accuracy"], "f1_macro": best_evaluation_metrics["f1_score"]}
@@ -404,6 +562,7 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         target_column=target_column,
         task=task,
         model_name=best["name"],
+        owner_id=owner_id,
     )
     _store_model(model_id, model_entry)
     beat_dummy = best_test_metrics[primary_metric] > dummy_test_metrics[primary_metric] if task == "classification" else best_test_metrics[primary_metric] < dummy_test_metrics[primary_metric]
@@ -437,12 +596,12 @@ def train_model(dataset_id: str, target_column: str, task: Task) -> dict[str, An
         ],
         "test_prediction_preview": samples,
         "prediction_preview_count": len(samples),
-        "note": "Candidates are selected using cross-validation on training data only. Every successfully trained candidate and the dummy baseline are reported on the same held-out evaluation split; those results do not change candidate selection. Generated models are kept in memory only and disappear when the backend restarts or the model cache is full. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
+        "note": "Candidates are selected using cross-validation on training data only. Every successfully trained candidate and the dummy baseline are reported on the same held-out evaluation split; those results do not change candidate selection. Generated models are kept in memory and can expire after inactivity, be evicted by newer models for your account, or disappear on restart. Downloads use pickle-based joblib; only load model files you trust. This app never loads uploaded model files.",
     }
 
 
-def download_model_bytes(model_id: str) -> bytes:
-    entry = get_model(model_id)
+def download_model_bytes(model_id: str, owner_id: str) -> bytes:
+    entry = get_model(model_id, owner_id)
     output = io.BytesIO()
     joblib.dump({
         "pipeline": entry.pipeline,
@@ -454,8 +613,8 @@ def download_model_bytes(model_id: str) -> bytes:
     return output.getvalue()
 
 
-def predict_csv(model_id: str, content: bytes, filename: str) -> dict[str, Any]:
-    model = get_model(model_id)
+def predict_csv(model_id: str, content: bytes, filename: str, owner_id: str) -> dict[str, Any]:
+    model = get_model(model_id, owner_id)
     frame = _decode_and_validate_csv(content, filename)
     missing_columns = [column for column in model.feature_columns if column not in frame.columns]
     if missing_columns:
@@ -479,3 +638,4 @@ def clear_registries_for_tests() -> None:
     with _registry_lock:
         _datasets.clear()
         _models.clear()
+    _training_limiter.clear()

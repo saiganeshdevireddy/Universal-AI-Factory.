@@ -1,5 +1,6 @@
 import io
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -12,15 +13,25 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.pipeline import Pipeline
 
 from app.main import app
+from app.api import dependencies
+from app.core.config import Settings
 from app.models.model_generator import TrainModelResponse
 from app.services import tabular_models
 
-client = TestClient(app)
+USER_A = "11111111-1111-4111-8111-111111111111"
+USER_B = "22222222-2222-4222-8222-222222222222"
+OWNER_A = USER_A
+client = TestClient(app, headers={"Authorization": "Bearer user-a"})
 SAMPLE_CSV = Path(__file__).parents[1] / "samples" / "tabular_sample.csv"
 
 
 @pytest.fixture(autouse=True)
-def reset_memory_registries():
+def reset_memory_registries(monkeypatch):
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(supabase_url="https://example.supabase.co", supabase_anon_key="anon-test"))
+    def make_client(token):
+        user_id = USER_A if token == "user-a" else USER_B
+        return SimpleNamespace(auth=SimpleNamespace(get_user=lambda _token: SimpleNamespace(user=SimpleNamespace(id=user_id, email=None))))
+    monkeypatch.setattr(dependencies, "create_authenticated_client", make_client)
     tabular_models.clear_registries_for_tests()
     yield
     tabular_models.clear_registries_for_tests()
@@ -79,6 +90,71 @@ def test_preview_train_compare_download_and_predict():
     assert predictions.status_code == 200
     assert predictions.json()["prediction_count"] == 2
     assert len(predictions.json()["predictions"]) == 2
+
+
+def test_dataset_and_model_operations_are_scoped_to_authenticated_owner():
+    preview = upload_csv(SAMPLE_CSV.read_bytes())
+    dataset_id = preview.json()["dataset_id"]
+    own_analysis = client.post(f"/api/v1/model-generator/datasets/{dataset_id}/intelligence")
+    assert own_analysis.status_code == 200
+    own_training = client.post("/api/v1/model-generator/train", json={"dataset_id": dataset_id, "target_column": "renewed", "task": "classification"})
+    assert own_training.status_code == 200
+    model_id = own_training.json()["model_id"]
+    assert client.get(f"/api/v1/model-generator/models/{model_id}/download").status_code == 200
+
+    other_headers = {"Authorization": "Bearer user-b"}
+    other_analysis = client.post(f"/api/v1/model-generator/datasets/{dataset_id}/intelligence", headers=other_headers)
+    other_training = client.post("/api/v1/model-generator/train", headers=other_headers, json={"dataset_id": dataset_id, "target_column": "renewed", "task": "classification"})
+    other_download = client.get(f"/api/v1/model-generator/models/{model_id}/download", headers=other_headers)
+    other_prediction = client.post(
+        f"/api/v1/model-generator/models/{model_id}/predict", headers=other_headers,
+        files={"file": ("new.csv", b"age,monthly_usage,plan\n29,35,premium\n", "text/csv")},
+    )
+    assert [response.status_code for response in [other_analysis, other_training, other_download, other_prediction]] == [404, 404, 404, 404]
+    assert all(response.json()["error"]["code"] == "MODEL_RESOURCE_UNAVAILABLE" for response in [other_analysis, other_training, other_download, other_prediction])
+    anonymous = TestClient(app)
+    assert anonymous.post(f"/api/v1/model-generator/datasets/{dataset_id}/intelligence").status_code == 401
+    assert anonymous.get(f"/api/v1/model-generator/models/{model_id}/download").status_code == 401
+    with pytest.raises(tabular_models.ModelInputError):
+        tabular_models.get_dataset_snapshot(dataset_id, USER_B)
+
+
+def test_training_limiter_enforces_global_and_per_user_concurrency(monkeypatch):
+    limiter = tabular_models.TrainingLimiter()
+    monkeypatch.setattr(tabular_models, "MAX_CONCURRENT_TRAININGS", 1)
+    monkeypatch.setattr(tabular_models, "MAX_CONCURRENT_TRAININGS_PER_USER", 1)
+    limiter.acquire(OWNER_A)
+    with pytest.raises(tabular_models.TrainingLimitError):
+        limiter.acquire(OWNER_A)
+    with pytest.raises(tabular_models.TrainingLimitError):
+        limiter.acquire(USER_B)
+    limiter.release(OWNER_A)
+    limiter.acquire(USER_B)
+    limiter.release(USER_B)
+
+
+def test_training_limiter_enforces_per_user_and_global_hourly_quotas(monkeypatch):
+    limiter = tabular_models.TrainingLimiter()
+    monkeypatch.setattr(tabular_models, "MAX_TRAININGS_PER_USER_PER_HOUR", 1)
+    monkeypatch.setattr(tabular_models, "MAX_TRAININGS_PER_HOUR", 1)
+    limiter.acquire(OWNER_A)
+    limiter.release(OWNER_A)
+    with pytest.raises(tabular_models.TrainingLimitError, match="rate limit"):
+        limiter.acquire(OWNER_A)
+    with pytest.raises(tabular_models.TrainingLimitError, match="Global training rate limit"):
+        limiter.acquire(USER_B)
+
+
+def test_training_capacity_returns_structured_429(monkeypatch):
+    preview = upload_csv(SAMPLE_CSV.read_bytes())
+    monkeypatch.setattr(tabular_models, "MAX_CONCURRENT_TRAININGS", 1)
+    tabular_models._training_limiter.acquire(USER_B)
+    try:
+        response = client.post("/api/v1/model-generator/train", json={"dataset_id": preview.json()["dataset_id"], "target_column": "renewed", "task": "classification"})
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == "TRAINING_LIMIT_REACHED"
+    finally:
+        tabular_models._training_limiter.release(USER_B)
 
 
 def test_regression_training_reports_rmse_and_r2():
@@ -237,7 +313,7 @@ def test_cv_winner_is_selected_before_all_candidates_share_the_same_holdout(monk
     monkeypatch.setattr(tabular_models, "cross_validate", lambda estimator, *args, **kwargs: {"test_score": np.array([-0.1, -0.1]) if estimator.named_steps["model"].candidate_name == "CV winner" else np.array([-1.0, -1.0])})
     monkeypatch.setattr(tabular_models, "_metric_report", lambda task, actual, predicted, labels=None: {"mae": 1.0, "mse": 1.0, "rmse": 1.0, "r2": 0.0})
 
-    result = tabular_models.train_model(preview.json()["dataset_id"], "target", "regression")
+    result = tabular_models.train_model(preview.json()["dataset_id"], "target", "regression", OWNER_A)
     assert result["model_name"] == "CV winner"
     assert result["selection_metrics"]["rmse"] == pytest.approx(0.1)
     assert result["comparison"][0]["metrics"]["rmse"] < result["comparison"][1]["metrics"]["rmse"]
@@ -296,7 +372,7 @@ def test_missing_feature_values_are_imputed_during_evaluation():
 def test_test_labels_cannot_affect_model_selection(monkeypatch):
     preview = upload_csv(SAMPLE_CSV.read_bytes())
     dataset_id = preview.json()["dataset_id"]
-    original = tabular_models.train_model(dataset_id, "renewed", "classification")
+    original = tabular_models.train_model(dataset_id, "renewed", "classification", OWNER_A)
 
     def corrupted_test_split(*args, **kwargs):
         x_train, x_test, y_train, y_test = sklearn_train_test_split(*args, **kwargs)
@@ -304,7 +380,7 @@ def test_test_labels_cannot_affect_model_selection(monkeypatch):
         return x_train, x_test, y_train, changed
 
     monkeypatch.setattr(tabular_models, "train_test_split", corrupted_test_split)
-    with_corrupted_test_labels = tabular_models.train_model(dataset_id, "renewed", "classification")
+    with_corrupted_test_labels = tabular_models.train_model(dataset_id, "renewed", "classification", OWNER_A)
 
     assert with_corrupted_test_labels["model_name"] == original["model_name"]
     assert with_corrupted_test_labels["selection_metrics"] == original["selection_metrics"]
@@ -314,7 +390,7 @@ def test_test_labels_cannot_affect_model_selection(monkeypatch):
 def test_reports_warning_when_selected_model_does_not_beat_dummy(monkeypatch):
     preview = upload_csv(SAMPLE_CSV.read_bytes())
     monkeypatch.setattr(tabular_models, "_metric_report", lambda task, actual, predicted, class_labels=None: {"accuracy": 0.5, "balanced_accuracy": 0.4, "precision": 0.4, "recall": 0.4, "f1_score": 0.4, "class_labels": class_labels or [], "confusion_matrix": []})
-    result = tabular_models.train_model(preview.json()["dataset_id"], "renewed", "classification")
+    result = tabular_models.train_model(preview.json()["dataset_id"], "renewed", "classification", OWNER_A)
     assert result["beats_dummy"] is False
     assert "did not beat the dummy baseline" in result["warning"]
 
@@ -338,7 +414,7 @@ def test_numeric_scaling_is_fitted_inside_training_pipeline(monkeypatch):
         "dataset_id": preview.json()["dataset_id"], "target_column": "target", "task": "regression",
     })
     assert response.status_code == 200
-    pipeline = tabular_models.get_model(response.json()["model_id"]).pipeline
+    pipeline = tabular_models.get_model(response.json()["model_id"], OWNER_A).pipeline
     numeric = pipeline.named_steps["preprocessing"].named_transformers_["numeric"]
     scaler = numeric.named_steps["scaler"]
     assert scaler.mean_[0] == pytest.approx(x_train["feature"].mean())
@@ -412,7 +488,7 @@ def test_candidate_programming_defect_is_not_reported_as_user_data_failure(monke
     monkeypatch.setattr(tabular_models, "_candidate_estimators", lambda _: [("Defective regressor", DefectiveRegressor())])
 
     with pytest.raises(RuntimeError, match="implementation defect"):
-        tabular_models.train_model(preview.json()["dataset_id"], "target", "regression")
+        tabular_models.train_model(preview.json()["dataset_id"], "target", "regression", OWNER_A)
 
 
 def test_category_preprocessing_is_fitted_on_training_rows_only():
@@ -427,7 +503,7 @@ def test_category_preprocessing_is_fitted_on_training_rows_only():
         "dataset_id": preview.json()["dataset_id"], "target_column": "target", "task": "classification",
     })
     assert response.status_code == 200
-    fitted = tabular_models.get_model(response.json()["model_id"]).pipeline
+    fitted = tabular_models.get_model(response.json()["model_id"], OWNER_A).pipeline
     preprocessing = fitted.named_steps["preprocessing"]
     categorical_pipeline = preprocessing.named_transformers_["categorical"]
     learned_categories = set(categorical_pipeline.named_steps["one_hot"].categories_[0])
@@ -476,17 +552,17 @@ def test_csv_validation_and_upload_limits():
 
 def test_dataset_and_model_caches_are_bounded():
     content = b"feature,target\n1,no\n2,yes\n3,no\n4,yes\n5,no\n6,yes\n7,no\n8,yes\n9,no\n10,yes\n"
-    dataset_ids = [upload_csv(content).json()["dataset_id"] for _ in range(tabular_models.MAX_DATASETS_IN_MEMORY + 1)]
-    assert len(tabular_models._datasets) == tabular_models.MAX_DATASETS_IN_MEMORY
+    dataset_ids = [upload_csv(content).json()["dataset_id"] for _ in range(tabular_models.MAX_DATASETS_PER_USER + 1)]
+    assert len(tabular_models._datasets) == tabular_models.MAX_DATASETS_PER_USER
     evicted = client.post("/api/v1/model-generator/train", json={
         "dataset_id": dataset_ids[0], "target_column": "target", "task": "classification",
     })
     assert evicted.status_code == 404
 
-    model_ids = [str(index) for index in range(tabular_models.MAX_MODELS_IN_MEMORY + 1)]
+    model_ids = [str(index) for index in range(tabular_models.MAX_MODELS_PER_USER + 1)]
     for model_id in model_ids:
-        tabular_models._store_model(model_id, tabular_models.ModelEntry(Pipeline(steps=[]), ["feature"], "target", "classification", "test"))
-    assert len(tabular_models._models) == tabular_models.MAX_MODELS_IN_MEMORY
+        tabular_models._store_model(model_id, tabular_models.ModelEntry(Pipeline(steps=[]), ["feature"], "target", "classification", "test", OWNER_A))
+    assert len(tabular_models._models) == tabular_models.MAX_MODELS_PER_USER
     assert client.get(f"/api/v1/model-generator/models/{model_ids[0]}/download").status_code == 404
 
 

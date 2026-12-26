@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from supabase_auth.errors import AuthApiError
 
 from app.api import dependencies
 from app.core.config import Settings
@@ -69,7 +70,7 @@ class FakeClient:
     @staticmethod
     def _get_user(user_id: str, invalid: bool):
         if invalid:
-            raise ValueError("bad token")
+            raise AuthApiError("bad token", 401, "bad_jwt")
         return SimpleNamespace(user=SimpleNamespace(id=user_id, email=f"{user_id[:4]}@example.test"))
 
 
@@ -128,6 +129,26 @@ def test_projects_reject_invalid_token(monkeypatch) -> None:
     response = client.get("/api/v1/projects", headers={"Authorization": "Bearer invalid"})
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "INVALID_TOKEN"
+
+
+@pytest.mark.parametrize("method,path,kwargs", [
+    ("post", "/api/v1/model-generator/datasets/preview", {"files": {"file": ("x.csv", b"x,y\n1,2\n", "text/csv")}}),
+    ("post", "/api/v1/model-generator/datasets/known-id/intelligence", {}),
+    ("get", "/api/v1/model-generator/sample", {}),
+    ("post", "/api/v1/model-generator/train", {"json": {"dataset_id": "known-id", "target_column": "y", "task": "regression"}}),
+    ("get", "/api/v1/model-generator/models/known-id/download", {}),
+    ("post", "/api/v1/model-generator/models/known-id/predict", {"files": {"file": ("x.csv", b"x\n1\n", "text/csv")}}),
+])
+def test_all_model_generator_routes_require_a_valid_bearer_token(monkeypatch, method, path, kwargs):
+    missing = getattr(client, method)(path, **kwargs)
+    assert missing.status_code == 401
+    assert missing.json()["error"]["code"] == "AUTH_REQUIRED"
+
+    monkeypatch.setattr(dependencies, "get_settings", lambda: Settings(supabase_url="https://example.supabase.co", supabase_anon_key="public-anon-key"))
+    monkeypatch.setattr(dependencies, "create_authenticated_client", lambda _token: FakeClient(USER_A, FakeDatabase(), invalid=True))
+    invalid = getattr(client, method)(path, headers={"Authorization": "Bearer bad-token"}, **kwargs)
+    assert invalid.status_code == 401
+    assert invalid.json()["error"]["code"] == "INVALID_TOKEN"
 
 
 def test_project_crud_and_owner_scope(configured_auth) -> None:
