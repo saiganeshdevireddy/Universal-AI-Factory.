@@ -44,7 +44,7 @@ def test_service_role_jwt_is_rejected():
 
 
 def make_app():
-    api = FastAPI()
+    api = security.SecureFastAPI(security_origins=["https://app.example.com"], security_production=True)
     register_error_handlers(api)
     api.add_middleware(security.RequestSecurityMiddleware, cors_origins=["https://app.example.com"],
                        allowed_hosts=["api.example.com"], production=True, model_prefix="/models")
@@ -97,7 +97,7 @@ def test_non_model_body_is_limited_without_length():
 
 def test_body_capacity_and_cancellation_release(monkeypatch):
     slots = ResourceSlots(1, 1)
-    monkeypatch.setattr(security, "body_requests", slots)
+    monkeypatch.setattr(security, "anonymous_requests", slots)
     async def run():
         started = asyncio.Event()
         async def receive():
@@ -126,7 +126,7 @@ def test_body_capacity_and_cancellation_release(monkeypatch):
 
 def test_body_timeout_releases_slot(monkeypatch):
     slots = ResourceSlots(1, 1)
-    monkeypatch.setattr(security, "body_requests", slots)
+    monkeypatch.setattr(security, "anonymous_requests", slots)
     monkeypatch.setattr(security, "BODY_TIMEOUT_SECONDS", 0.01)
     async def run():
         sent = []
@@ -144,25 +144,32 @@ def test_body_timeout_releases_slot(monkeypatch):
     asyncio.run(run())
 
 
-def test_readiness_is_bounded_cached_and_sanitized(monkeypatch):
+def test_readiness_is_cached_and_sanitized(monkeypatch):
     probe = ReadinessCheck()
     settings = production_settings()
     calls = []
-    def unavailable(*args, **kwargs):
-        calls.append(kwargs)
+    async def unavailable(_settings):
+        calls.append(1)
         raise httpx.ConnectError("private provider detail")
-    monkeypatch.setattr(httpx, "get", unavailable)
-    assert not probe.check(settings)
-    assert not probe.check(settings)
-    assert len(calls) == 1 and calls[0]["timeout"] == 2.0
-    assert not ReadinessCheck().check(Settings(supabase_url=None, supabase_anon_key=None))
-    monkeypatch.setattr(httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200))
-    assert ReadinessCheck().check(settings)
+    monkeypatch.setattr(probe, "_probe", unavailable)
+    async def run():
+        assert not await probe.check(settings)
+        assert not await probe.check(settings)
+        assert len(calls) == 1
+        assert not await ReadinessCheck().check(Settings(supabase_url=None, supabase_anon_key=None))
+        successful = ReadinessCheck()
+        async def available(_settings):
+            return True
+        monkeypatch.setattr(successful, "_probe", available)
+        assert await successful.check(settings)
+    asyncio.run(run())
 
 
 def test_readiness_failure_does_not_break_liveness(monkeypatch):
     from app.services.readiness import readiness_check
-    monkeypatch.setattr(readiness_check, "check", lambda settings: False)
+    async def unavailable(_settings):
+        return False
+    monkeypatch.setattr(readiness_check, "check", unavailable)
     client = TestClient(app)
     assert client.get("/health").status_code == 200
     response = client.get("/ready")

@@ -68,14 +68,26 @@ headers. Authentication uses bearer tokens and Supabase browser storage;
 the API does not issue authentication cookies.
 
 `/health` is liveness. `/ready` checks the configured Supabase Auth health
-endpoint with a two-second timeout and a five-second cache. A failed probe
+endpoint with a two-second total asynchronous deadline and a five-second cache.
+Expired results are never served as success while a refresh is in progress.
+Concurrent refreshes return not ready until the active probe finishes. A failed probe
 returns 503 without provider details. This does not verify database RLS or
 live user sessions. Run the documented two-account check separately.
 
 Non-model request bodies are limited to 64 KiB. Model uploads retain their
-existing limits. Body buffering admits at most 16 requests globally and four
-per client address, with a 30-second body-read deadline. These process-local
-limits do not replace ingress rate limiting or a hard process memory limit.
+existing limits. The router rejects unknown routes without buffering. Protected
+project and model requests verify identity before body buffering. Authenticated
+buffering admits at most 16 requests globally and four per verified user.
+Separate public-write capacity is four globally and two per client address.
+Body reads have a 30-second total deadline. Model work retains its separate
+limits. Verification admission is bounded before entering the shared thread
+pool.
+
+These limits are process-local and do not replace ingress rate limits,
+connection limits or a hard memory cap. A flood of invalid bearer tokens can
+still occupy the verification pool before identity is known. Configure
+per-client rate limits at the trusted ingress. Proxy addresses must be
+configured correctly for client-based limits to be meaningful.
 The model registry and quotas require a single worker.
 
 The full npm audit may flag Vitest, Tinypool and jsdom development tooling.

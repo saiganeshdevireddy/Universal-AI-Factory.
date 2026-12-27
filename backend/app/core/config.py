@@ -20,9 +20,10 @@ def _origin(value: str, https_only: bool = False) -> bool:
     try:
         parsed = urlsplit(value)
         _ = parsed.port
-        return (value == value.strip() and "*" not in value
+        return (value == value.strip() and "*" not in value and "?" not in value and "#" not in value
+                and bool(re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?", parsed.netloc))
                 and parsed.scheme in ({"https"} if https_only else {"http", "https"})
-                and bool(parsed.hostname) and _valid_host(parsed.hostname or "") and parsed.username is None and parsed.password is None
+                and not parsed.netloc.endswith(":") and bool(parsed.hostname) and _valid_host(parsed.hostname or "") and parsed.username is None and parsed.password is None
                 and not parsed.path and not parsed.query and not parsed.fragment
                 and not any(c.isspace() for c in value))
     except ValueError:
@@ -98,7 +99,7 @@ class Settings(BaseSettings):
                 raise ValueError("Production ALLOWED_HOSTS must contain public host names")
             if any(_local_host(urlsplit(origin).hostname or "") for origin in self.cors_origins):
                 raise ValueError("Production CORS_ORIGINS must not use localhost")
-            if not self.supabase_url or not _origin(self.supabase_url.rstrip("/"), True) or _local_host(urlsplit(self.supabase_url).hostname or "") or not self.supabase_anon_key:
+            if not self.supabase_url or not _origin(self.supabase_url.removesuffix("/"), True) or _local_host(urlsplit(self.supabase_url).hostname or "") or not self.supabase_anon_key:
                 raise ValueError("Production requires an HTTPS SUPABASE_URL and public SUPABASE_ANON_KEY")
         return self
 
