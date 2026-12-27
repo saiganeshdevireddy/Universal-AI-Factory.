@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { AlertCircle, BarChart3, RefreshCw } from 'lucide-react'
-import { getDatasetIntelligence, type DatasetIntelligence } from './lib/api'
+import { getDatasetIntelligence, isDatasetUnavailable, type DatasetIntelligence } from './lib/api'
 
 type PanelState =
   | { datasetId: string; status: 'loading' }
   | { datasetId: string; status: 'error'; message: string }
   | { datasetId: string; status: 'success'; report: DatasetIntelligence }
 
-export function DatasetIntelligencePanel({ datasetId, accessToken }: { datasetId: string; accessToken: string }) {
+export function DatasetIntelligencePanel({ datasetId, accessToken, onUnavailable }: { datasetId: string; accessToken: string; onUnavailable?: (id: string) => void }) {
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState<PanelState>({ datasetId, status: 'loading' })
 
@@ -19,11 +19,12 @@ export function DatasetIntelligencePanel({ datasetId, accessToken }: { datasetId
       .then(report => { if (active) setState({ datasetId, status: 'success', report }) })
       .catch(cause => {
         if (active && !controller.signal.aborted) {
+          if (isDatasetUnavailable(cause)) onUnavailable?.(datasetId)
           setState({ datasetId, status: 'error', message: cause instanceof Error ? cause.message : 'Dataset analysis failed.' })
         }
       })
     return () => { active = false; controller.abort() }
-  }, [datasetId, accessToken, attempt])
+  }, [datasetId, accessToken, attempt, onUnavailable])
 
   const current = state.datasetId === datasetId ? state : { datasetId, status: 'loading' as const }
   if (current.status === 'loading') {

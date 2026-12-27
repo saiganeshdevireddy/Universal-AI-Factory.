@@ -38,15 +38,28 @@ export type DatasetIntelligence = {
 }
 export type PredictionResult = { model_id: string; model_name: string; task: 'classification' | 'regression'; prediction_count: number; predictions: unknown[]; preview_limited: boolean }
 
-async function readApiError(response: Response): Promise<Error> {
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number, public readonly code?: string) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+export function isDatasetUnavailable(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404 && error.code === 'MODEL_RESOURCE_UNAVAILABLE'
+}
+
+async function readApiError(response: Response): Promise<ApiError> {
   let message = `Request failed (${response.status})`
+  let code: string | undefined
   try {
-    const body = await response.json() as { error?: { message?: string; details?: { candidate_failures?: { name: string; error: string }[] } } }
+    const body = await response.json() as { error?: { code?: string; message?: string; details?: { candidate_failures?: { name: string; error: string }[] } } }
     message = body.error?.message ?? message
+    code = body.error?.code
     const failures = body.error?.details?.candidate_failures
     if (failures?.length) message += ` ${failures.map(failure => `${failure.name}: ${failure.error}`).join(' ' )}`
   } catch { /* Preserve status message for non-JSON errors. */ }
-  return new Error(message)
+  return new ApiError(message, response.status, code)
 }
 
 const EXPIRED_SESSION_MESSAGE = 'Your session expired. Please sign in again.'
