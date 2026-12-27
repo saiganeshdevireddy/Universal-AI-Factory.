@@ -52,6 +52,10 @@ The backend keeps up to two datasets and two models per account, with global cap
 
 The small synthetic test/example CSV is `backend/samples/tabular_sample.csv` and is also downloadable from the generator page. It is example data, not a real-world dataset or a promise of model quality.
 
+## Model Analyzer
+
+After training in AI Model Generator, open Model Analyzer to view the latest completed run, candidate comparisons, baseline metrics and classification confusion matrix. The report is held in the signed-in dashboard session and clears on sign-out, account change or page reload. It does not persist model artifacts.
+
 ## Tests and build
 
 ```powershell
