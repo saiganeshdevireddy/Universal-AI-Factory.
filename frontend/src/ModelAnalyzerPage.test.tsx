@@ -45,6 +45,9 @@ describe('Model Analyzer', () => {
     render(<ModelAnalyzerPage training={classification} onGenerate={vi.fn()}/>)
     expect(screen.getByRole('heading', { name: /classifier/i })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: /confusion matrix/i })).toBeInTheDocument()
+    for (const label of ['Macro Precision', 'Macro Recall', 'Macro F1']) {
+      expect(screen.getByRole('columnheader', { name: label })).toBeInTheDocument()
+    }
     const baseline = screen.getByRole('row', { name: /dummy baseline/i })
     expect(within(baseline).getAllByText('0.5000')).toHaveLength(3)
     expect(screen.getByText('Selected').closest('tr')).toHaveClass('best-row')

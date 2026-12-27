@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react'
+import { useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent, type MutableRefObject } from 'react'
 import { AlertCircle, BrainCircuit, CheckCircle2, Download, FileSpreadsheet, Play, RotateCcw, Upload } from 'lucide-react'
 import { DatasetIntelligencePanel } from './DatasetIntelligencePanel'
 import { ModelEvaluationReport } from './ModelAnalyzerPage'
@@ -6,7 +6,8 @@ import { downloadGeneratedModel, downloadSampleCsv, predictWithGeneratedModel, p
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
-export function ModelGeneratorPage({ accessToken, onTrainingComplete }: { accessToken: string; onTrainingComplete: (result: TrainingResult) => void }) {
+export function ModelGeneratorPage({ accessToken, onTrainingComplete, trainingGeneration }: { accessToken: string; onTrainingComplete: (result: TrainingResult) => void; trainingGeneration: MutableRefObject<number> }) {
+  const activeTraining = useRef<number | null>(null)
   const [file, setFile] = useState<File | null>(null)
   const [dataset, setDataset] = useState<DatasetPreview | null>(null)
   const [target, setTarget] = useState('')
@@ -18,8 +19,23 @@ export function ModelGeneratorPage({ accessToken, onTrainingComplete }: { access
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
 
+  function invalidateTraining() {
+    const request = activeTraining.current
+    if (request === null) return false
+    if (trainingGeneration.current === request) trainingGeneration.current += 1
+    activeTraining.current = null
+    return true
+  }
+
+  useLayoutEffect(() => () => {
+    const request = activeTraining.current
+    if (request !== null && trainingGeneration.current === request) trainingGeneration.current += 1
+    activeTraining.current = null
+  }, [trainingGeneration])
+
   function onFileChange(event: ChangeEvent<HTMLInputElement>) {
     const next = event.target.files?.[0] ?? null
+    if (invalidateTraining()) setBusy(false)
     setFile(next); setDataset(null); setTraining(null); setPrediction(null); setPredictionFile(null); setError(''); setMessage('')
     if (next && next.size > MAX_UPLOAD_BYTES) setError('CSV exceeds the 10 MB upload limit.')
     else if (next && !next.name.toLowerCase().endsWith('.csv')) setError('Choose a file with a .csv extension.')
@@ -40,10 +56,19 @@ export function ModelGeneratorPage({ accessToken, onTrainingComplete }: { access
   async function train(event: FormEvent) {
     event.preventDefault()
     if (!dataset || !target) return
+    const request = ++trainingGeneration.current
+    activeTraining.current = request
+    const isCurrent = () => activeTraining.current === request && trainingGeneration.current === request
     setBusy(true); setError(''); setMessage('')
-    try { const result = await trainTabularModel(dataset.dataset_id, target, task, accessToken); setTraining(result); onTrainingComplete(result); setPrediction(null) }
-    catch (cause) { setError(cause instanceof Error ? cause.message : 'Training failed.') }
-    finally { setBusy(false) }
+    try {
+      const result = await trainTabularModel(dataset.dataset_id, target, task, accessToken)
+      if (!isCurrent()) return
+      setTraining(result); onTrainingComplete(result); setPrediction(null)
+    } catch (cause) {
+      if (isCurrent()) setError(cause instanceof Error ? cause.message : 'Training failed.')
+    } finally {
+      if (isCurrent()) { activeTraining.current = null; setBusy(false) }
+    }
   }
 
   async function downloadModel() {
@@ -80,6 +105,7 @@ export function ModelGeneratorPage({ accessToken, onTrainingComplete }: { access
   }
 
   function reset() {
+    if (invalidateTraining()) setBusy(false)
     setFile(null); setDataset(null); setTarget(''); setTraining(null); setPredictionFile(null); setPrediction(null); setError(''); setMessage('')
   }
 

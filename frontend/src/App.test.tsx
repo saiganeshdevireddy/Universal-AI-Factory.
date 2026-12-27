@@ -398,3 +398,144 @@ describe('connected Model Analyzer', () => {
     expect(screen.getByText('No evaluation yet')).toBeInTheDocument()
   })
 })
+
+function deferredTrainingResponse() {
+  let resolve!: (value: ReturnType<typeof json>) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<ReturnType<typeof json>>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function mockTrainingResponses(responses: ReturnType<typeof deferredTrainingResponse>[]) {
+  let trainingCalls = 0
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.endsWith('/api/v1/status')) return json(apiStatus)
+    if (url.endsWith('/api/v1/projects')) return json([])
+    if (url.endsWith('/datasets/preview')) return json(samplePreview)
+    if (url.endsWith('/intelligence')) return json(intelligenceResult)
+    if (url.endsWith('/model-generator/train')) {
+      const response = responses[trainingCalls++]
+      if (!response) throw new Error('Unexpected training request')
+      return response.promise
+    }
+    return json({}, 404)
+  }))
+}
+
+async function openGenerator() {
+  fireEvent.click(screen.getByRole('button', { name: /ai model generator/i }))
+  await screen.findByLabelText(/dataset csv/i)
+}
+
+async function uploadAndTrain(filename = 'sample.csv') {
+  fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['age,renewed\\n22,yes'], filename)] } })
+  fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+  await screen.findByRole('heading', { name: /dataset preview/i })
+  fireEvent.change(screen.getByLabelText(/target column/i), { target: { value: 'renewed' } })
+  fireEvent.click(screen.getByRole('button', { name: /train and compare baselines/i }))
+  await waitFor(() => expect(screen.getByRole('button', { name: /working/i })).toBeDisabled())
+}
+
+async function expectEmptyAnalyzer() {
+  fireEvent.click(screen.getByRole('button', { name: /model analyzer/i }))
+  expect(screen.getByText('No evaluation yet')).toBeInTheDocument()
+}
+
+describe('training request invalidation', () => {
+  it('ignores a success after Start over', async () => {
+    const pending = deferredTrainingResponse()
+    mockTrainingResponses([pending])
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    await uploadAndTrain()
+    fireEvent.click(screen.getByRole('button', { name: /start over/i }))
+    await act(async () => { pending.resolve(json(trainingResult)); await pending.promise })
+    expect(screen.queryByRole('heading', { name: /logistic regression/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /upload and preview/i })).toBeDisabled()
+    await expectEmptyAnalyzer()
+  })
+
+  it('ignores a failure after replacing the dataset', async () => {
+    const pending = deferredTrainingResponse()
+    mockTrainingResponses([pending])
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    await uploadAndTrain()
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['x,y'], 'replacement.csv')] } })
+    await act(async () => { pending.reject(new Error('Obsolete training error')); await pending.promise.catch(() => {}) })
+    expect(screen.queryByText('Obsolete training error')).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: /logistic regression/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /upload and preview/i })).toBeEnabled()
+    await expectEmptyAnalyzer()
+  })
+
+  it('keeps the newer result when responses resolve out of order', async () => {
+    const older = deferredTrainingResponse()
+    const newer = deferredTrainingResponse()
+    mockTrainingResponses([older, newer])
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    await uploadAndTrain()
+    fireEvent.click(screen.getByRole('button', { name: /start over/i }))
+    await uploadAndTrain('second.csv')
+    const latest = { ...trainingResult, model_id: 'newer', model_name: 'New classifier' }
+    await act(async () => { newer.resolve(json(latest)); await newer.promise })
+    expect(await screen.findByRole('heading', { name: /new classifier/i })).toBeInTheDocument()
+    await act(async () => { older.resolve(json(trainingResult)); await older.promise })
+    expect(screen.getByRole('heading', { name: /new classifier/i })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: /logistic regression/i })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /model analyzer/i }))
+    expect(screen.getByRole('heading', { name: /new classifier/i })).toBeInTheDocument()
+  })
+
+  it('ignores a failure after navigation without changing a newer request loading state', async () => {
+    const older = deferredTrainingResponse()
+    const newer = deferredTrainingResponse()
+    mockTrainingResponses([older, newer])
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    await uploadAndTrain()
+    await expectEmptyAnalyzer()
+    await openGenerator()
+    await uploadAndTrain('second.csv')
+    await act(async () => { older.reject(new Error('Obsolete failure')); await older.promise.catch(() => {}) })
+    expect(screen.queryByText('Obsolete failure')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /working/i })).toBeDisabled()
+    await act(async () => { newer.resolve(json(regressionResult)); await newer.promise })
+    expect(await screen.findByRole('heading', { name: /ridge regression/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /model analyzer/i }))
+    expect(screen.getByRole('heading', { name: /ridge regression/i })).toBeInTheDocument()
+  })
+
+  it.each(['account change', 'sign-out'] as const)('ignores a pending result after %s', async (reason) => {
+    const pending = deferredTrainingResponse()
+    mockTrainingResponses([pending])
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    await uploadAndTrain()
+    const change = authMocks.onAuthStateChange.mock.calls[0][0] as (event: string, value: Session | null) => void
+    if (reason === 'account change') {
+      const other = { ...session, access_token: 'other-token', user: { ...session.user, id: 'user-2', user_metadata: { display_name: 'Blair Example' } } } as Session
+      act(() => change('SIGNED_IN', other))
+      await screen.findByRole('heading', { name: /welcome, blair/i })
+    } else {
+      act(() => change('SIGNED_OUT', null))
+      await waitFor(() => expect(screen.queryByRole('button', { name: /ai model generator/i })).not.toBeInTheDocument())
+      act(() => change('SIGNED_IN', session))
+      await screen.findByRole('heading', { name: /welcome, avery/i })
+    }
+    await act(async () => { pending.resolve(json(trainingResult)); await pending.promise })
+    await openGenerator()
+    expect(screen.queryByRole('heading', { name: /logistic regression/i })).not.toBeInTheDocument()
+    await expectEmptyAnalyzer()
+  })
+})

@@ -10,6 +10,15 @@ export function ModelAnalyzerPage({ training, onGenerate }: { training: Training
   </>
 }
 
+function metricLabel(metric: string, task: TrainingResult['task']) {
+  if (task === 'classification') {
+    if (metric === 'precision') return 'Macro Precision'
+    if (metric === 'recall') return 'Macro Recall'
+    if (metric === 'f1_score') return 'Macro F1'
+  }
+  return metric.replace(/_/g, ' ')
+}
+
 export function ModelEvaluationReport({ training, actions }: { training: TrainingResult; actions?: ReactNode }) {
   const evaluationColumns = training.task === 'classification' ? ['accuracy', 'balanced_accuracy', 'precision', 'recall', 'f1_score'] : ['mae', 'mse', 'rmse', 'r2']
   const classificationMetrics = training.task === 'classification' && isClassificationMetrics(training.evaluation_metrics) ? training.evaluation_metrics : null
@@ -18,10 +27,10 @@ export function ModelEvaluationReport({ training, actions }: { training: Trainin
     <p className="result-note">{training.note}</p>
     {training.warning && <div className="notice error-notice" role="alert">{training.warning}</div>}
     <h3>Selected model metrics</h3>
-    <dl className="evaluation-metrics">{evaluationColumns.map(metric => <div key={metric}><dt>{metric.replace(/_/g, ' ')}</dt><dd>{formatMetric(getMetric(training.evaluation_metrics, metric))}</dd></div>)}</dl>
+    <dl className="evaluation-metrics">{evaluationColumns.map(metric => <div key={metric}><dt>{metricLabel(metric, training.task)}</dt><dd>{formatMetric(getMetric(training.evaluation_metrics, metric))}</dd></div>)}</dl>
     <h3>Candidate comparison</h3>
     <p>Selection uses {training.selection_metric.replace(/_/g, ' ')} across {training.cross_validation_folds} training-only folds. Evaluation metrics below use the same held-out split for each successful candidate.</p>
-    <div className="table-scroll"><table className="metrics-table"><thead><tr><th>Candidate</th><th>CV selection score</th>{evaluationColumns.map(metric => <th key={metric}>{metric.replace(/_/g, ' ')}</th>)}<th>Status</th></tr></thead><tbody>
+    <div className="table-scroll"><table className="metrics-table"><thead><tr><th>Candidate</th><th>CV selection score</th>{evaluationColumns.map(metric => <th key={metric}>{metricLabel(metric, training.task)}</th>)}<th>Status</th></tr></thead><tbody>
       {training.comparison.map(candidate => <tr className={candidate.name === training.model_name ? 'best-row' : ''} key={candidate.name}><td>{candidate.name}{candidate.name === training.model_name && <span className="best-badge">Selected</span>}</td><td>{formatMetric(candidate.metrics[training.selection_metric])}</td>{evaluationColumns.map(metric => <td key={metric}>{formatMetric(getMetric(candidate.evaluation_metrics, metric))}</td>)}<td>{candidate.status === 'failed' ? candidate.error ?? 'Training failed' : candidate.evaluation_error ? `Evaluation failed: ${candidate.evaluation_error}` : 'Evaluated'}</td></tr>)}
       <tr className="dummy-row"><td>Dummy baseline</td><td>—</td>{evaluationColumns.map(metric => <td key={metric}>{formatMetric(getMetric(training.dummy_evaluation_metrics, metric))}</td>)}<td>Baseline</td></tr>
     </tbody></table></div>
