@@ -3,7 +3,7 @@ import { cleanup, render, screen } from '@testing-library/react'
 import { DatasetIntelligencePanel } from './DatasetIntelligencePanel'
 import { getDatasetIntelligence, type DatasetIntelligence } from './lib/api'
 
-vi.mock('./lib/api', () => ({ getDatasetIntelligence: vi.fn() }))
+vi.mock('./lib/api', () => ({ getDatasetIntelligence: vi.fn(), isDatasetUnavailable: () => false }))
 
 afterEach(() => { cleanup(); vi.resetAllMocks() })
 

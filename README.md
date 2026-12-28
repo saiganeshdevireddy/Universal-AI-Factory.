@@ -1,6 +1,6 @@
 # Universal AI Factory
 
-A foundation for creating and managing AI models and applications. The repository contains an independently runnable React/Vite frontend and FastAPI backend. The AI Model Generator includes a local tabular classification/regression MVP using scikit-learn. Other AI generation, analysis, and deployment integrations remain unimplemented and never return fabricated results.
+A foundation for creating and managing AI models and applications. The repository contains an independently runnable React/Vite frontend and FastAPI backend. The AI Model Generator includes a local tabular classification/regression MVP using scikit-learn. The platform includes a connected Model Analyzer for completed tabular training runs. Provider-backed model analysis, application generation and deployment remain future integrations.
 
 ## Repository layout
 
@@ -52,6 +52,12 @@ The backend keeps up to two datasets and two models per account, with global cap
 
 The small synthetic test/example CSV is `backend/samples/tabular_sample.csv` and is also downloadable from the generator page. It is example data, not a real-world dataset or a promise of model quality.
 
+## Dataset Manager
+
+Upload a CSV from Dataset Manager or AI Model Generator to add it to the current dashboard session. Select a dataset to inspect its preview, column metadata and quality report, or use it for training. Removing an entry removes it from the session catalog only.
+
+The catalog clears on sign-out, account change or page reload. Dataset contents remain in the backend process and may expire or be evicted. Re-upload the CSV if a dataset becomes unavailable. No persistent dataset storage is provided.
+
 ## Model Analyzer
 
 After training in AI Model Generator, open Model Analyzer to view the latest completed run, candidate comparisons, baseline metrics and classification confusion matrix. The report is held in the signed-in dashboard session and clears on sign-out, account change or page reload. It does not persist model artifacts.
@@ -99,4 +105,4 @@ After configuring Supabase and applying both migrations, open two separate brows
 
 ## Current scope
 
-The dashboard includes Supabase sign-up/login/logout and session restore, protected pages, authenticated owner-scoped project CRUD, API health/versioning and the local tabular model workflow. Model generation beyond tabular baselines, model analysis, and app deployment remain incomplete.
+The dashboard includes Supabase sign-up/login/logout and session restore, protected pages, authenticated owner-scoped project CRUD, API health/versioning and the local tabular model workflow. The Dataset Manager provides a session-only catalog of uploaded CSV previews and connects them to the Model Generator. Provider-backed model generation and app deployment remain incomplete.

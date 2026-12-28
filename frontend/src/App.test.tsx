@@ -539,3 +539,209 @@ describe('training request invalidation', () => {
     await expectEmptyAnalyzer()
   })
 })
+
+describe('Dataset Manager workspace', () => {
+  function datasetApi(overrides: {
+    preview?: (count: number) => ReturnType<typeof json> | Promise<ReturnType<typeof json>>
+    intelligence?: (id: string, count: number) => ReturnType<typeof json> | Promise<ReturnType<typeof json>>
+  } = {}) {
+    let uploads = 0
+    let analyses = 0
+    return vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/status')) return json(apiStatus)
+      if (url.endsWith('/api/v1/projects')) return json([])
+      if (url.endsWith('/datasets/preview')) {
+        const count = ++uploads
+        return overrides.preview?.(count) ?? json({ ...samplePreview, dataset_id: 'dataset-' + count, filename: 'data-' + count + '.csv' })
+      }
+      const match = url.match(/\/datasets\/([^/]+)\/intelligence$/)
+      if (match) {
+        const count = ++analyses
+        return overrides.intelligence?.(match[1], count) ?? json({ ...intelligenceResult, dataset_id: match[1] })
+      }
+      if (url.endsWith('/model-generator/train')) return json(trainingResult)
+      return json({}, 404)
+    })
+  }
+
+  async function openManager() {
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    fireEvent.click(screen.getByRole('button', { name: /dataset manager/i }))
+    await screen.findByRole('heading', { name: 'Dataset Manager' })
+  }
+
+  async function uploadFile(name: string) {
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['age,renewed\\n22,yes'], name)] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+  }
+
+  it('uploads, previews, lists and selects datasets with quality reports', async () => {
+    vi.stubGlobal('fetch', datasetApi())
+    render(<App />)
+    await openManager()
+    expect(screen.getByText(/no datasets yet/i)).toBeInTheDocument()
+    await uploadFile('first.csv')
+    expect(await screen.findByRole('heading', { name: 'Dataset preview' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: /quality and column profile/i })).toBeInTheDocument()
+    await uploadFile('second.csv')
+    expect(await screen.findByRole('heading', { name: 'data-2.csv' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /data-1.csv.*24 rows/i }))
+    expect(screen.getByRole('heading', { name: 'data-1.csv' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /column information/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /remove from session/i }))
+    expect(screen.queryByRole('button', { name: /data-1.csv.*24 rows/i })).not.toBeInTheDocument()
+  })
+
+  it('retries a failed upload without requiring a new file', async () => {
+    vi.stubGlobal('fetch', datasetApi({ preview: count => count === 1
+      ? json({ error: { message: 'Upload unavailable' } }, 503)
+      : json(samplePreview) }))
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Upload unavailable')
+    fireEvent.click(screen.getByRole('button', { name: /retry upload/i }))
+    expect(await screen.findByRole('heading', { name: 'Dataset preview' })).toBeInTheDocument()
+  })
+
+  it('retries an intelligence failure', async () => {
+    vi.stubGlobal('fetch', datasetApi({ intelligence: (id, count) => count === 1
+      ? json({ error: { message: 'Analysis unavailable' } }, 503)
+      : json({ ...intelligenceResult, dataset_id: id }) }))
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Analysis unavailable')
+    fireEvent.click(screen.getByRole('button', { name: /retry analysis/i }))
+    expect(await screen.findByRole('heading', { name: /quality and column profile/i })).toBeInTheDocument()
+  })
+
+  it('marks expired datasets unavailable and directs the user to re-upload', async () => {
+    vi.stubGlobal('fetch', datasetApi({ intelligence: () => json({ error: { code: 'MODEL_RESOURCE_UNAVAILABLE', message: 'Dataset unavailable' } }, 404) }))
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    expect(await screen.findByText(/no longer available on the backend/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /use in model generator/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /unavailable/i })).toBeInTheDocument()
+  })
+
+  it('reuses the selected dataset for training and the existing analyzer', async () => {
+    const fetchMock = datasetApi()
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    await screen.findByRole('heading', { name: 'Dataset preview' })
+    fireEvent.click(screen.getByRole('button', { name: /use in model generator/i }))
+    expect(await screen.findByLabelText(/session dataset/i)).toHaveValue('dataset-1')
+    fireEvent.change(screen.getByLabelText(/target column/i), { target: { value: 'renewed' } })
+    fireEvent.click(screen.getByRole('button', { name: /train and compare baselines/i }))
+    await screen.findByRole('heading', { name: /logistic regression/i })
+    const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/model-generator/train'))
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ dataset_id: 'dataset-1', target_column: 'renewed' })
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/datasets/preview'))).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: /model analyzer/i }))
+    expect(screen.getByRole('heading', { name: /logistic regression/i })).toBeInTheDocument()
+  })
+
+  it('includes uploads from the generator in the manager catalog', async () => {
+    vi.stubGlobal('fetch', datasetApi())
+    render(<App />)
+    await screen.findByRole('heading', { name: /welcome, avery/i })
+    await openGenerator()
+    fireEvent.change(screen.getByLabelText(/dataset csv/i), { target: { files: [new File(['a,b'], 'sample.csv')] } })
+    fireEvent.click(screen.getByRole('button', { name: /upload and preview/i }))
+    await screen.findByRole('heading', { name: 'Dataset preview' })
+    fireEvent.click(screen.getByRole('button', { name: /dataset manager/i }))
+    expect(await screen.findByRole('heading', { name: 'data-1.csv' })).toBeInTheDocument()
+  })
+
+  it.each(['account change', 'sign-out'] as const)('clears catalog on %s', async reason => {
+    vi.stubGlobal('fetch', datasetApi())
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    await screen.findByRole('heading', { name: 'Dataset preview' })
+    const change = authMocks.onAuthStateChange.mock.calls[0][0] as (event: string, value: Session | null) => void
+    if (reason === 'account change') {
+      const other = { ...session, access_token: 'other-token', user: { ...session.user, id: 'user-2', user_metadata: { display_name: 'Blair Example' } } } as Session
+      act(() => change('SIGNED_IN', other))
+      await screen.findByRole('heading', { name: /welcome, blair/i })
+    } else {
+      act(() => change('SIGNED_OUT', null))
+      await waitFor(() => expect(screen.queryByRole('button', { name: /dataset manager/i })).not.toBeInTheDocument())
+      act(() => change('SIGNED_IN', session))
+      await screen.findByRole('heading', { name: /welcome, avery/i })
+    }
+    fireEvent.click(screen.getByRole('button', { name: /dataset manager/i }))
+    expect(screen.getByText(/no datasets yet/i)).toBeInTheDocument()
+  })
+
+  it('ignores an older upload after file replacement and a newer upload', async () => {
+    const older = deferredTrainingResponse()
+    const newer = deferredTrainingResponse()
+    vi.stubGlobal('fetch', datasetApi({ preview: count => count === 1 ? older.promise : newer.promise }))
+    render(<App />)
+    await openManager()
+    await uploadFile('old.csv')
+    expect(screen.getByRole('button', { name: /uploading/i })).toBeDisabled()
+    await uploadFile('new.csv')
+    await act(async () => { newer.resolve(json({ ...samplePreview, dataset_id: 'new', filename: 'new.csv' })); await newer.promise })
+    expect(await screen.findByRole('heading', { name: 'new.csv' })).toBeInTheDocument()
+    await act(async () => { older.resolve(json({ ...samplePreview, dataset_id: 'old', filename: 'old.csv' })); await older.promise })
+    expect(screen.queryByRole('heading', { name: 'old.csv' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /old.csv/i })).not.toBeInTheDocument()
+  })
+
+  it('ignores an upload that resolves after an account switch', async () => {
+    const pending = deferredTrainingResponse()
+    vi.stubGlobal('fetch', datasetApi({ preview: () => pending.promise }))
+    render(<App />)
+    await openManager()
+    await uploadFile('private.csv')
+    const change = authMocks.onAuthStateChange.mock.calls[0][0] as (event: string, value: Session | null) => void
+    const other = { ...session, access_token: 'other-token', user: { ...session.user, id: 'user-2', user_metadata: { display_name: 'Blair Example' } } } as Session
+    act(() => change('SIGNED_IN', other))
+    await screen.findByRole('heading', { name: /welcome, blair/i })
+    await act(async () => { pending.resolve(json(samplePreview)); await pending.promise })
+    fireEvent.click(screen.getByRole('button', { name: /dataset manager/i }))
+    expect(screen.getByText(/no datasets yet/i)).toBeInTheDocument()
+  })
+  it('preserves a newer selection while an upload is pending', async () => {
+    const pending = deferredTrainingResponse()
+    vi.stubGlobal('fetch', datasetApi({ preview: count => count === 1 ? json(samplePreview) : pending.promise }))
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    await screen.findByRole('heading', { name: 'Dataset preview' })
+    await uploadFile('new.csv')
+    fireEvent.click(screen.getByRole('button', { name: /sample.csv.*24 rows/i }))
+    await act(async () => { pending.resolve(json({ ...samplePreview, dataset_id: 'new', filename: 'new.csv' })); await pending.promise })
+    expect(screen.getByRole('heading', { name: 'sample.csv' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /new.csv.*24 rows/i })).toBeInTheDocument()
+  })
+
+  it('marks a dataset unavailable if training discovers it expired', async () => {
+    const base = datasetApi()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/model-generator/train')) {
+        return json({ error: { code: 'MODEL_RESOURCE_UNAVAILABLE', message: 'Dataset expired' } }, 404)
+      }
+      return base(input, init)
+    }))
+    render(<App />)
+    await openManager()
+    await uploadFile('sample.csv')
+    await screen.findByRole('heading', { name: 'Dataset preview' })
+    fireEvent.click(screen.getByRole('button', { name: /use in model generator/i }))
+    fireEvent.change(screen.getByLabelText(/target column/i), { target: { value: 'renewed' } })
+    fireEvent.click(screen.getByRole('button', { name: /train and compare baselines/i }))
+    expect(await screen.findByText(/no longer available. upload/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /train and compare baselines/i })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: /dataset manager/i }))
+    expect(screen.getByText(/no longer available on the backend/i)).toBeInTheDocument()
+  })
+
+})

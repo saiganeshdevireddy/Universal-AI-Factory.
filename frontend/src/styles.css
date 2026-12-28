@@ -18,3 +18,12 @@
 .evaluation-metrics div { min-width: 7rem; }
 .evaluation-metrics dt { text-transform: capitalize; color: #64748b; font-size: 0.85rem; }
 .evaluation-metrics dd { margin: 0.2rem 0 0; font-weight: 600; }
+
+.dataset-workspace { display: grid; grid-template-columns: minmax(190px, 1fr) minmax(0, 3fr); gap: 1rem; margin-top: 1rem; align-items: start; }
+.dataset-catalog, .dataset-detail { min-width: 0; }
+.dataset-catalog-list { list-style: none; display: grid; gap: .5rem; padding: 0; }
+.dataset-catalog-list button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+.dataset-catalog-list button[aria-pressed="true"] { border-color: #9c7dff; color: #ddd2ff; }
+.dataset-detail > h2 { overflow-wrap: anywhere; }
+.dataset-detail > .secondary-button { margin-top: 1rem; }
+@media (max-width: 800px) { .dataset-workspace { grid-template-columns: minmax(0, 1fr); } }

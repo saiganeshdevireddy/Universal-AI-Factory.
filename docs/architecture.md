@@ -36,6 +36,17 @@ Migration `0001_initial_schema.sql` defines profiles/projects, RLS, and the priv
 
 The frontend restores Supabase Auth sessions and attaches access tokens to project API requests. Project records are managed by FastAPI, not browser local storage. Real RLS isolation still requires the documented two-account test against a configured Supabase project.
 
+## Session Dataset Manager
+
+The signed-in dashboard keeps a catalog of preview responses in memory. Dataset
+Manager and Model Generator share the catalog and reuse the existing preview,
+intelligence and training endpoints. Removing an entry only removes its
+dashboard reference. Sign-out, account changes and page reload clear the catalog.
+
+The backend registry remains process-local and can expire or evict entries.
+A missing dataset must be uploaded again. The catalog is not a persistent
+inventory and cannot restore datasets after a reload or backend restart.
+
 ## Dataset intelligence thresholds
 
 The profile is descriptive and does not alter training input. Native boolean/numeric dtypes are detected directly; string values are boolean when all non-empty values are among `true/false`, `yes/no`, or `y/n` and have at most two distinct values. Datetimes are inferred when at least 90% of non-empty values parse. Other strings are text when median length is at least 80 characters, otherwise categorical. Numeric summaries exclude non-finite values; standard deviation is population standard deviation (`ddof=0`). Outliers use 1.5 × IQR fences. Categorical summaries return at most five frequent values. Warnings have stable codes for duplicate rows, all-missing/constant columns, high missingness/cardinality, IQR outliers, and non-finite numeric values.
