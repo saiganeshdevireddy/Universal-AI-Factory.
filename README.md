@@ -100,3 +100,13 @@ After configuring Supabase and applying both migrations, open two separate brows
 ## Current scope
 
 The dashboard includes Supabase sign-up/login/logout and session restore, protected pages, authenticated owner-scoped project CRUD, API health/versioning and the local tabular model workflow. Model generation beyond tabular baselines, model analysis, and app deployment remain incomplete.
+
+
+## Production configuration
+
+See [production security and operations](docs/architecture.md#production-security-and-operations)
+for HTTPS, trusted hosts, environment variables, single-worker limitations and
+health probes. Build the frontend with `npm ci` and `npm run build` after
+setting the public Vite environment variables. Run the API behind a trusted
+TLS ingress without Uvicorn reload. Live Supabase and RLS checks are required
+before public deployment.
